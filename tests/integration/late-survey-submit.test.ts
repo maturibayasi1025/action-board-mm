@@ -54,8 +54,18 @@ function adminUrl(): string {
   return url;
 }
 
-function databaseUrl(database: string): string {
+function databaseUrl(
+  database: string,
+  user?: string,
+  password?: string,
+): string {
   const parsed = new URL(adminUrl());
+  if (user) {
+    parsed.username = user;
+  }
+  if (password) {
+    parsed.password = password;
+  }
   parsed.pathname = `/${database}`;
   return parsed.toString();
 }
@@ -153,6 +163,7 @@ async function applyFixMigration(client: Client): Promise<void> {
 
 describe("late survey submit against extensions.pgcrypto", () => {
   let client: Client;
+  let caller: Client;
 
   beforeAll(async () => {
     const maintenance = new Client({ connectionString: adminUrl() });
@@ -167,18 +178,25 @@ describe("late survey submit against extensions.pgcrypto", () => {
       DO $$
       BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'survey_caller') THEN
-          CREATE ROLE survey_caller NOLOGIN NOSUPERUSER NOINHERIT;
+          CREATE ROLE survey_caller NOINHERIT NOSUPERUSER LOGIN PASSWORD 'survey_caller';
         END IF;
       END
       $$;
     `);
     await maintenance.query(
+      "ALTER ROLE survey_caller WITH LOGIN PASSWORD 'survey_caller' NOSUPERUSER NOINHERIT",
+    );
+    await maintenance.query(
       "ALTER ROLE survey_caller SET search_path TO public",
+    );
+    await maintenance.query(
+      `GRANT CONNECT ON DATABASE ${ident(DB_NAME)} TO survey_caller`,
     );
     await maintenance.end();
 
     client = new Client({ connectionString: databaseUrl(DB_NAME) });
     await client.connect();
+    await client.query("GRANT USAGE ON SCHEMA public TO survey_caller");
     await client.query("CREATE SCHEMA extensions");
     await client.query("CREATE EXTENSION pgcrypto SCHEMA extensions");
     await client.query("CREATE SCHEMA auth");
@@ -288,9 +306,25 @@ describe("late survey submit against extensions.pgcrypto", () => {
       "SELECT count(*)::int AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'digest' AND n.nspname = 'public'",
     );
     expect(publicDigest.rows[0].n).toBe(0);
+
+    caller = new Client({
+      connectionString: databaseUrl(DB_NAME, "survey_caller", "survey_caller"),
+    });
+    await caller.connect();
+    const session = await caller.query<{
+      user_name: string;
+      search_path: string;
+      rolsuper: boolean;
+    }>(
+      "SELECT current_user AS user_name, current_setting('search_path') AS search_path, rolsuper FROM pg_roles WHERE rolname = current_user",
+    );
+    expect(session.rows[0].user_name).toBe("survey_caller");
+    expect(session.rows[0].search_path).toBe("public");
+    expect(session.rows[0].rolsuper).toBe(false);
   }, 30000);
 
   afterAll(async () => {
+    await caller?.end();
     await client?.end();
     const maintenance = new Client({ connectionString: adminUrl() });
     await maintenance.connect();
@@ -339,15 +373,14 @@ describe("late survey submit against extensions.pgcrypto", () => {
     userId: string,
     token: string,
   ): Promise<string | null> {
-    await client.query("BEGIN");
+    await caller.query("BEGIN");
     try {
-      await client.query("SET LOCAL search_path TO public");
-      await client.query(
+      await caller.query("SET LOCAL search_path TO public");
+      await caller.query(
         "SELECT set_config('request.jwt.claim.sub', $1, true)",
         [userId],
       );
-      await client.query("SET LOCAL ROLE survey_caller");
-      const meta = await client.query<{
+      const meta = await caller.query<{
         user_name: string;
         search_path: string;
       }>(
@@ -359,14 +392,14 @@ describe("late survey submit against extensions.pgcrypto", () => {
       if (meta.rows[0].search_path !== "public") {
         throw new Error(`search_path is ${meta.rows[0].search_path}`);
       }
-      await client.query(
+      await caller.query(
         `SELECT public.${ident(SOURCE[kind].fn)}($1::uuid, $2::jsonb, $3::uuid, $4::text)`,
         [SURVEY_ID, JSON.stringify(rowsFor(kind)), GRANT_ID, token],
       );
-      await client.query("COMMIT");
+      await caller.query("COMMIT");
       return null;
     } catch (error) {
-      await client.query("ROLLBACK");
+      await caller.query("ROLLBACK");
       const message = pgMessage(error);
       if (message === null) {
         throw error;
