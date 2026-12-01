@@ -2,6 +2,12 @@ import { logPostgrestError } from "@/lib/supabase/log-postgrest-error";
 import type { PostgrestError } from "@supabase/supabase-js";
 
 const UNEXPECTED_MESSAGE = "回答の送信に失敗しました";
+const UUID_PATTERN =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+function maskUserIds(value: string): string {
+  return value.replace(UUID_PATTERN, "[uuid]");
+}
 
 /** replace_*_responses RPC の Postgres 例外をユーザー向け文言に寄せる */
 export function mapSurveyRpcErrorMessage(message: string): string {
@@ -47,12 +53,19 @@ export function logSurveyRpcError(
   extra: { surveyId: string; userId: string; rowCount: number },
 ): string {
   const message = mapSurveyRpcErrorMessage(error.message);
-  logPostgrestError(
-    context,
-    error,
-    message === UNEXPECTED_MESSAGE
-      ? { surveyId: extra.surveyId, rowCount: extra.rowCount }
-      : extra,
-  );
+  if (message === UNEXPECTED_MESSAGE) {
+    logPostgrestError(
+      context,
+      {
+        ...error,
+        message: maskUserIds(error.message),
+        details: "",
+        hint: "",
+      },
+      { surveyId: extra.surveyId, rowCount: extra.rowCount },
+    );
+    return message;
+  }
+  logPostgrestError(context, error, extra);
   return message;
 }

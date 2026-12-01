@@ -3,6 +3,7 @@
 import { submitSurveyResponse } from "@/app/(protected)/surveys/[id]/actions";
 import { submitAwardResponse } from "@/app/(protected)/surveys/award/[id]/actions";
 import { createClient } from "@/lib/supabase/server";
+import * as Sentry from "@sentry/nextjs";
 
 jest.mock("next/cache", () => ({
   revalidatePath: jest.fn(),
@@ -12,6 +13,10 @@ jest.mock("@/lib/supabase/server", () => ({
   createClient: jest.fn(),
 }));
 
+jest.mock("@sentry/nextjs", () => ({
+  captureMessage: jest.fn(),
+}));
+
 const USER_ID = "9f3c0000-0000-4000-8000-000000000001";
 const SURVEY_ID = "9f3c0000-0000-4000-8000-000000000002";
 const QUESTION_ID = "9f3c0000-0000-4000-8000-000000000003";
@@ -19,6 +24,31 @@ const GRANT_ID = "9f3c0000-0000-4000-8000-000000000004";
 const TOKEN = "fixture-grant-token-9f3c";
 const ANSWER = "fixture-answer-9f3c";
 const DIGEST_ERROR = "function digest(bytea, unknown) does not exist";
+const UNIQUE_DETAIL = `Key (survey_id, user_id, question_id)=(${SURVEY_ID}, ${USER_ID}, ${QUESTION_ID}) already exists.`;
+
+type RpcError = {
+  name: string;
+  message: string;
+  code: string;
+  details: string | null;
+  hint: string | null;
+};
+
+const digestError: RpcError = {
+  name: "PostgrestError",
+  message: DIGEST_ERROR,
+  code: "42883",
+  details: UNIQUE_DETAIL,
+  hint: "You might need to add explicit type casts.",
+};
+
+const knownLateGrantError: RpcError = {
+  name: "PostgrestError",
+  message: "invalid late grant",
+  code: "P0001",
+  details: null,
+  hint: null,
+};
 
 const endedSurvey = {
   id: SURVEY_ID,
@@ -43,6 +73,7 @@ function chain(load: () => { data: unknown; error: unknown }) {
 function mockClient(
   table: "award_questions" | "enps_questions",
   question: unknown,
+  rpcError: RpcError = digestError,
 ) {
   let questionPages = 0;
   return {
@@ -69,19 +100,18 @@ function mockClient(
     },
     rpc: async () => ({
       data: null,
-      error: {
-        name: "PostgrestError",
-        message: DIGEST_ERROR,
-        code: "42883",
-        details: "No function matches the given name and argument types.",
-        hint: "You might need to add explicit type casts.",
-      },
+      error: rpcError,
     }),
   };
 }
 
 function loggedText(calls: unknown[][]): string {
   return calls.map((args) => JSON.stringify(args)).join("\n");
+}
+
+async function sentryExtraText(): Promise<string> {
+  await new Promise((resolve) => setImmediate(resolve));
+  return JSON.stringify(jest.mocked(Sentry.captureMessage).mock.calls);
 }
 
 describe("unexpected survey RPC errors", () => {
@@ -119,6 +149,13 @@ describe("unexpected survey RPC errors", () => {
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(ANSWER);
     expect(text).not.toContain(USER_ID);
+    expect(text).not.toContain("already exists");
+    const sentryText = await sentryExtraText();
+    expect(sentryText).toContain(DIGEST_ERROR);
+    expect(sentryText).not.toContain(TOKEN);
+    expect(sentryText).not.toContain(ANSWER);
+    expect(sentryText).not.toContain(USER_ID);
+    expect(sentryText).not.toContain("already exists");
   });
 
   it("logs the eNPS digest failure without the token, answer, or user id", async () => {
@@ -152,5 +189,74 @@ describe("unexpected survey RPC errors", () => {
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(ANSWER);
     expect(text).not.toContain(USER_ID);
+    expect(text).not.toContain("already exists");
+    const sentryText = await sentryExtraText();
+    expect(sentryText).toContain(DIGEST_ERROR);
+    expect(sentryText).not.toContain(TOKEN);
+    expect(sentryText).not.toContain(ANSWER);
+    expect(sentryText).not.toContain(USER_ID);
+    expect(sentryText).not.toContain("already exists");
   });
+
+  it.each([
+    ["award", submitAwardResponse],
+    ["eNPS", submitSurveyResponse],
+  ] as const)(
+    "keeps surveyId, userId, rowCount, code, and message for a known %s RPC error",
+    async (kind, submit) => {
+      const question =
+        kind === "award"
+          ? {
+              id: QUESTION_ID,
+              question_text: "fixture",
+              question_type: "text",
+              question_group: "team_value",
+              display_order: 1,
+              is_required: true,
+              placeholder: null,
+              help_text: null,
+            }
+          : {
+              id: QUESTION_ID,
+              question_text: "fixture",
+              question_type: "text",
+              display_order: 1,
+              is_required: true,
+              is_active: true,
+              parent_question_id: null,
+              created_at: "2020-01-01T00:00:00.000Z",
+              updated_at: "2020-01-01T00:00:00.000Z",
+            };
+      const table = kind === "award" ? "award_questions" : "enps_questions";
+      jest.mocked(createClient).mockImplementation(async () => {
+        return mockClient(table, question, knownLateGrantError) as never;
+      });
+      const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+
+      const result = await submit(
+        SURVEY_ID,
+        [{ question_id: QUESTION_ID, text_value: ANSWER }],
+        { grantId: GRANT_ID, token: TOKEN },
+      );
+
+      expect(result).toEqual({
+        ok: false,
+        message:
+          "期限後回答のリンクが無効か、期限切れです。管理者に再発行を依頼してください。",
+      });
+      const text = loggedText(spy.mock.calls);
+      expect(text).toContain(SURVEY_ID);
+      expect(text).toContain(USER_ID);
+      expect(text).toContain('"rowCount":1');
+      expect(text).toContain('"code":"P0001"');
+      expect(text).toContain("invalid late grant");
+      expect(text).not.toContain(TOKEN);
+      expect(text).not.toContain(ANSWER);
+      const sentryText = await sentryExtraText();
+      expect(sentryText).toContain(USER_ID);
+      expect(sentryText).toContain("invalid late grant");
+      expect(sentryText).not.toContain(TOKEN);
+      expect(sentryText).not.toContain(ANSWER);
+    },
+  );
 });

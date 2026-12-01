@@ -15,6 +15,7 @@ const FIX_MIGRATION = "20261201120000_qualify_late_survey_digest.sql";
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_USER_ID = "22222222-2222-4222-8222-222222222222";
 const SURVEY_ID = "33333333-3333-4333-8333-333333333333";
+const OPEN_SURVEY_ID = "66666666-6666-4666-8666-666666666666";
 const QUESTION_ID = "44444444-4444-4444-8444-444444444444";
 const GRANT_ID = "55555555-5555-4555-8555-555555555555";
 const TOKEN = "fixture-grant-token";
@@ -44,9 +45,12 @@ const SOURCE: Record<
 
 function adminUrl(): string {
   const url =
-    process.env.SURVEY_LATE_TEST_DATABASE_URL ||
-    process.env.DATABASE_URL ||
-    "postgresql://postgres:postgres@127.0.0.1:5432/postgres";
+    process.env.SURVEY_LATE_TEST_DATABASE_URL || process.env.DATABASE_URL;
+  if (!url) {
+    throw new Error(
+      "DATABASE_URL または SURVEY_LATE_TEST_DATABASE_URL が必要です。接続先のポートは推測しません。",
+    );
+  }
   const host = new URL(url).hostname;
   if (host !== "localhost" && host !== "127.0.0.1" && host !== "::1") {
     throw new Error(`refusing non-local database host: ${host}`);
@@ -291,6 +295,14 @@ describe("late survey submit against extensions.pgcrypto", () => {
       "INSERT INTO enps_questions (id, is_active) VALUES ($1, true)",
       [QUESTION_ID],
     );
+    await client.query(
+      "INSERT INTO award_surveys (id, is_active, start_date, end_date) VALUES ($1, true, now() - interval '2 days', now() + interval '2 days')",
+      [OPEN_SURVEY_ID],
+    );
+    await client.query(
+      "INSERT INTO enps_surveys (id, is_active, start_date, end_date) VALUES ($1, true, now() - interval '2 days', now() + interval '2 days')",
+      [OPEN_SURVEY_ID],
+    );
 
     const extension = await client.query(
       "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'",
@@ -320,7 +332,18 @@ describe("late survey submit against extensions.pgcrypto", () => {
 
   afterAll(async () => {
     await caller?.end();
-    await client?.end();
+    if (client) {
+      await client.query(`
+        DO $$
+        BEGIN
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'survey_caller') THEN
+            DROP OWNED BY survey_caller;
+          END IF;
+        END
+        $$;
+      `);
+      await client.end();
+    }
     const maintenance = new Client({ connectionString: adminUrl() });
     await maintenance.connect();
     await maintenance.query(
@@ -328,6 +351,7 @@ describe("late survey submit against extensions.pgcrypto", () => {
       [DB_NAME],
     );
     await maintenance.query(`DROP DATABASE IF EXISTS ${ident(DB_NAME)}`);
+    await maintenance.query("DROP ROLE IF EXISTS survey_caller");
     await maintenance.end();
   });
 
@@ -347,13 +371,39 @@ describe("late survey submit against extensions.pgcrypto", () => {
 
   async function seedGrant(
     kind: SurveyKind,
-    options: { userId?: string; expiresSql: string; usedSql: string },
+    options: {
+      userId?: string;
+      surveyId?: string;
+      expiresSql: string;
+      usedSql: string;
+    },
   ): Promise<void> {
     await client.query(
       `INSERT INTO ${ident(SOURCE[kind].grants)} (id, survey_id, user_id, token_hash, expires_at, used_at)
        VALUES ($1, $2, $3, encode(extensions.digest(convert_to($4, 'UTF8'), 'sha256'), 'hex'), ${options.expiresSql}, ${options.usedSql})`,
-      [GRANT_ID, SURVEY_ID, options.userId ?? USER_ID, TOKEN],
+      [
+        GRANT_ID,
+        options.surveyId ?? SURVEY_ID,
+        options.userId ?? USER_ID,
+        TOKEN,
+      ],
     );
+  }
+
+  async function functionShape(kind: SurveyKind): Promise<{
+    prosecdef: boolean;
+    proconfig: string[] | null;
+    proacl: string | null;
+  }> {
+    const result = await client.query(
+      `SELECT p.prosecdef, p.proconfig, p.proacl::text AS proacl
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = $1 AND p.pronargs = 4`,
+      [SOURCE[kind].fn],
+    );
+    expect(result.rows).toHaveLength(1);
+    return result.rows[0];
   }
 
   function rowsFor(kind: SurveyKind): unknown[] {
@@ -366,7 +416,9 @@ describe("late survey submit against extensions.pgcrypto", () => {
   async function callLate(
     kind: SurveyKind,
     userId: string,
-    token: string,
+    token: string | null,
+    surveyId = SURVEY_ID,
+    grantId: string | null = GRANT_ID,
   ): Promise<string | null> {
     await caller.query("BEGIN");
     try {
@@ -378,18 +430,22 @@ describe("late survey submit against extensions.pgcrypto", () => {
       const meta = await caller.query<{
         user_name: string;
         search_path: string;
+        rolsuper: boolean;
       }>(
-        "SELECT current_user AS user_name, current_setting('search_path') AS search_path",
+        "SELECT current_user AS user_name, current_setting('search_path') AS search_path, rolsuper FROM pg_roles WHERE rolname = current_user",
       );
       if (meta.rows[0].user_name !== "survey_caller") {
         throw new Error(`caller is ${meta.rows[0].user_name}`);
+      }
+      if (meta.rows[0].rolsuper) {
+        throw new Error("caller is a superuser");
       }
       if (meta.rows[0].search_path !== "public") {
         throw new Error(`search_path is ${meta.rows[0].search_path}`);
       }
       await caller.query(
         `SELECT public.${ident(SOURCE[kind].fn)}($1::uuid, $2::jsonb, $3::uuid, $4::text)`,
-        [SURVEY_ID, JSON.stringify(rowsFor(kind)), GRANT_ID, token],
+        [surveyId, JSON.stringify(rowsFor(kind)), grantId, token],
       );
       await caller.query("COMMIT");
       return null;
@@ -428,12 +484,19 @@ describe("late survey submit against extensions.pgcrypto", () => {
         usedSql: "NULL",
       });
 
+      const beforeShape = await functionShape(kind);
       const before = await callLate(kind, USER_ID, TOKEN);
       expect(before).toBe(DIGEST_ERROR);
       expect(await responseCount(kind)).toBe(0);
       expect(await usedAt(kind)).toBeNull();
 
       await applyFixMigration(client);
+      const afterShape = await functionShape(kind);
+      expect(afterShape.prosecdef).toBe(true);
+      expect(JSON.stringify(afterShape.proconfig)).toContain(
+        "search_path=public",
+      );
+      expect(afterShape.proacl).toBe(beforeShape.proacl);
 
       const after = await callLate(kind, USER_ID, TOKEN);
       expect(after).toBeNull();
@@ -534,6 +597,49 @@ describe("late survey submit against extensions.pgcrypto", () => {
         `SELECT is_late_submission FROM ${ident(SOURCE[kind].responses)}`,
       );
       expect(kept.rows[0].is_late_submission).toBe(false);
+    },
+  );
+
+  it.each(["award", "enps"] as const)(
+    "%s in-period submit without a grant saves and leaves used_at unset",
+    async (kind) => {
+      await installOld(kind);
+      await applyFixMigration(client);
+      await resetRows();
+      await seedGrant(kind, {
+        surveyId: OPEN_SURVEY_ID,
+        expiresSql: "now() + interval '2 days'",
+        usedSql: "NULL",
+      });
+
+      const saved = await callLate(kind, USER_ID, null, OPEN_SURVEY_ID, null);
+      expect(saved).toBeNull();
+      const rows = await client.query(
+        `SELECT is_late_submission FROM ${ident(SOURCE[kind].responses)} WHERE survey_id = $1`,
+        [OPEN_SURVEY_ID],
+      );
+      expect(rows.rows).toHaveLength(1);
+      expect(rows.rows[0].is_late_submission).toBe(false);
+      expect(await usedAt(kind)).toBeNull();
+    },
+  );
+
+  it.each(["award", "enps"] as const)(
+    "%s rejects a closed survey submitted without a grant",
+    async (kind) => {
+      await installOld(kind);
+      await applyFixMigration(client);
+      await resetRows();
+      await seedGrant(kind, {
+        expiresSql: "now() + interval '2 days'",
+        usedSql: "NULL",
+      });
+
+      expect(await callLate(kind, USER_ID, null, SURVEY_ID, null)).toContain(
+        "survey not available",
+      );
+      expect(await responseCount(kind)).toBe(0);
+      expect(await usedAt(kind)).toBeNull();
     },
   );
 });
