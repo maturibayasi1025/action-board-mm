@@ -50,6 +50,18 @@ const knownLateGrantError: RpcError = {
   hint: null,
 };
 
+const DETAIL_MARKER = "fixture-detail-marker";
+const HINT_MARKER = "fixture-hint-marker";
+const messageWithUserId = `duplicate key value violates unique constraint "fixture_responses_survey_id_user_id_question_id_key" (${USER_ID})`;
+
+const unexpectedMessageWithUserId: RpcError = {
+  name: "PostgrestError",
+  message: messageWithUserId,
+  code: "23505",
+  details: `${DETAIL_MARKER} ${UNIQUE_DETAIL}`,
+  hint: HINT_MARKER,
+};
+
 const endedSurvey = {
   id: SURVEY_ID,
   is_active: true,
@@ -117,6 +129,7 @@ async function sentryExtraText(): Promise<string> {
 describe("unexpected survey RPC errors", () => {
   afterEach(() => {
     jest.restoreAllMocks();
+    jest.mocked(Sentry.captureMessage).mockClear();
   });
 
   it("logs the award digest failure without the token, answer, or user id", async () => {
@@ -257,6 +270,68 @@ describe("unexpected survey RPC errors", () => {
       expect(sentryText).toContain("invalid late grant");
       expect(sentryText).not.toContain(TOKEN);
       expect(sentryText).not.toContain(ANSWER);
+    },
+  );
+
+  it.each([
+    ["award", "award_questions", submitAwardResponse],
+    ["eNPS", "enps_questions", submitSurveyResponse],
+  ] as const)(
+    "masks a user id inside an unexpected %s RPC message",
+    async (kind, table, submit) => {
+      const question =
+        kind === "award"
+          ? {
+              id: QUESTION_ID,
+              question_text: "fixture",
+              question_type: "text",
+              question_group: "team_value",
+              display_order: 1,
+              is_required: true,
+              placeholder: null,
+              help_text: null,
+            }
+          : {
+              id: QUESTION_ID,
+              question_text: "fixture",
+              question_type: "text",
+              display_order: 1,
+              is_required: true,
+              is_active: true,
+              parent_question_id: null,
+              created_at: "2020-01-01T00:00:00.000Z",
+              updated_at: "2020-01-01T00:00:00.000Z",
+            };
+      jest.mocked(createClient).mockImplementation(async () => {
+        return mockClient(
+          table,
+          question,
+          unexpectedMessageWithUserId,
+        ) as never;
+      });
+      const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+
+      const result = await submit(
+        SURVEY_ID,
+        [{ question_id: QUESTION_ID, text_value: ANSWER }],
+        { grantId: GRANT_ID, token: TOKEN },
+      );
+
+      expect(result).toEqual({
+        ok: false,
+        message: "回答の送信に失敗しました",
+      });
+      const text = loggedText(spy.mock.calls);
+      const sentryText = await sentryExtraText();
+      for (const logged of [text, sentryText]) {
+        expect(logged).toContain("[uuid]");
+        expect(logged).not.toContain(USER_ID);
+        expect(logged).not.toContain(TOKEN);
+        expect(logged).not.toContain(ANSWER);
+        expect(logged).not.toContain(DETAIL_MARKER);
+        expect(logged).not.toContain(HINT_MARKER);
+        expect(logged).not.toContain("already exists");
+      }
     },
   );
 });
