@@ -184,12 +184,6 @@ describe("late survey submit against extensions.pgcrypto", () => {
       $$;
     `);
     await maintenance.query(
-      "ALTER ROLE survey_caller WITH LOGIN PASSWORD 'survey_caller' NOSUPERUSER NOINHERIT",
-    );
-    await maintenance.query(
-      "ALTER ROLE survey_caller SET search_path TO public",
-    );
-    await maintenance.query(
       `GRANT CONNECT ON DATABASE ${ident(DB_NAME)} TO survey_caller`,
     );
     await maintenance.end();
@@ -311,6 +305,7 @@ describe("late survey submit against extensions.pgcrypto", () => {
       connectionString: databaseUrl(DB_NAME, "survey_caller", "survey_caller"),
     });
     await caller.connect();
+    await caller.query("SET search_path TO public");
     const session = await caller.query<{
       user_name: string;
       search_path: string;
