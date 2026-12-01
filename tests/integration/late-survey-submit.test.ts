@@ -332,27 +332,19 @@ describe("late survey submit against extensions.pgcrypto", () => {
 
   afterAll(async () => {
     await caller?.end();
-    if (client) {
-      await client.query(`
-        DO $$
-        BEGIN
-          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'survey_caller') THEN
-            DROP OWNED BY survey_caller;
-          END IF;
-        END
-        $$;
-      `);
-      await client.end();
-    }
+    await client?.end();
     const maintenance = new Client({ connectionString: adminUrl() });
     await maintenance.connect();
-    await maintenance.query(
-      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
-      [DB_NAME],
-    );
-    await maintenance.query(`DROP DATABASE IF EXISTS ${ident(DB_NAME)}`);
-    await maintenance.query("DROP ROLE IF EXISTS survey_caller");
-    await maintenance.end();
+    try {
+      await maintenance.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+        [DB_NAME],
+      );
+      await maintenance.query(`DROP DATABASE IF EXISTS ${ident(DB_NAME)}`);
+      await maintenance.query("DROP ROLE IF EXISTS survey_caller");
+    } finally {
+      await maintenance.end();
+    }
   });
 
   async function installOld(kind: SurveyKind): Promise<void> {
