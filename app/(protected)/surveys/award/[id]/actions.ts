@@ -1,9 +1,8 @@
 "use server";
 
 import { fetchAllRows } from "@/lib/supabase/fetch-all-rows";
-import { logPostgrestError } from "@/lib/supabase/log-postgrest-error";
 import { createClient } from "@/lib/supabase/server";
-import { mapSurveyRpcErrorMessage } from "@/lib/survey/map-survey-rpc-error";
+import { logSurveyRpcError } from "@/lib/survey/map-survey-rpc-error";
 import {
   checkSurveySubmitAllowed,
   recordSurveySubmitSuccess,
@@ -126,12 +125,18 @@ export async function submitAwardResponse(
   });
 
   if (rpcError) {
-    logPostgrestError("submitAwardResponse replace_award_responses", rpcError, {
-      surveyId,
-      userId: user.id,
-      rowCount: responses.length,
-    });
-    return { ok: false, message: mapSurveyRpcErrorMessage(rpcError.message) };
+    return {
+      ok: false,
+      message: logSurveyRpcError(
+        "submitAwardResponse replace_award_responses",
+        rpcError,
+        {
+          surveyId,
+          userId: user.id,
+          rowCount: responses.length,
+        },
+      ),
+    };
   }
 
   await recordSurveySubmitSuccess(supabase, surveyId, user.id);

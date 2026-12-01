@@ -1,3 +1,8 @@
+import { logPostgrestError } from "@/lib/supabase/log-postgrest-error";
+import type { PostgrestError } from "@supabase/supabase-js";
+
+const UNEXPECTED_MESSAGE = "回答の送信に失敗しました";
+
 /** replace_*_responses RPC の Postgres 例外をユーザー向け文言に寄せる */
 export function mapSurveyRpcErrorMessage(message: string): string {
   if (message.includes("not authenticated")) {
@@ -33,5 +38,21 @@ export function mapSurveyRpcErrorMessage(message: string): string {
   if (message.includes("invalid response for question type")) {
     return "回答形式が正しくありません。やり直してください。";
   }
-  return "回答の送信に失敗しました";
+  return UNEXPECTED_MESSAGE;
+}
+
+export function logSurveyRpcError(
+  context: string,
+  error: PostgrestError,
+  extra: { surveyId: string; userId: string; rowCount: number },
+): string {
+  const message = mapSurveyRpcErrorMessage(error.message);
+  logPostgrestError(
+    context,
+    error,
+    message === UNEXPECTED_MESSAGE
+      ? { surveyId: extra.surveyId, rowCount: extra.rowCount }
+      : extra,
+  );
+  return message;
 }
