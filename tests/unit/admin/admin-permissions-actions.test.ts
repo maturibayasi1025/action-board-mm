@@ -218,3 +218,92 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
     },
   ]);
 });
+
+describe("一覧の取りこぼし", () => {
+  const admins = Array.from({ length: 450 }, (_, i) => {
+    const suffix = String(i).padStart(12, "0");
+    return {
+      id: `dddddddd-0000-4000-8000-${suffix}`,
+      email: `granted-${i}@example.com`,
+    };
+  });
+
+  beforeEach(() => {
+    process.env.OWNER_USER_IDS = admins.map(({ id }) => id).join(",");
+    process.env.OWNER_EMAILS = OWNER.email;
+    state.authUsers = [OWNER, ...admins];
+    state.profiles = admins.map(({ id }, i) => ({ id, name: `管理者${i}` }));
+    // 最後の1人だけは取り消していない
+    state.revocations = admins
+      .slice(0, -1)
+      .map(({ id }) => ({ user_id: id, restored_at: null }));
+  });
+
+  it.each([1000, 100, 7])(
+    "返却上限が %i 行でも、取り消し中の人は全員「取り消し済み」になり、名前も欠けない",
+    async (maxRows) => {
+      state.maxRows = maxRows;
+      const result = await listAdminPermissions();
+      if (!result.success) throw new Error(result.error);
+
+      const granted = result.admins.filter(
+        ({ kind }) => kind === "granted_admin",
+      );
+      expect(granted).toHaveLength(admins.length);
+      expect(
+        granted.filter(({ status }) => status !== "revoked"),
+      ).toMatchObject([
+        { key: admins[admins.length - 1].id, status: "active" },
+      ]);
+      expect(granted.filter(({ name }) => name === null)).toEqual([]);
+    },
+  );
+
+  it("途中の問い合わせが失敗したら、読めた分だけで一覧を返さない", async () => {
+    state.maxRows = 100;
+    let reads = 0;
+    jest.mocked(createServiceClient).mockImplementation(async () => {
+      const client = fakeServiceClient(state);
+      const from = client.from.bind(client);
+      client.from = ((table: "admin_permission_revocations") => {
+        if (table === "admin_permission_revocations") {
+          reads += 1;
+          if (reads === 2) {
+            return fakeServiceClient({
+              ...state,
+              dbError: { message: "timeout" },
+            }).from(table);
+          }
+        }
+        return from(table);
+      }) as typeof client.from;
+      return client;
+    });
+
+    expect(await listAdminPermissions()).toEqual(
+      rejected("管理者の一覧を取得できませんでした"),
+    );
+    expect(reads).toBe(2);
+  });
+});
+
+it("大文字で書かれた ID は、設定値の不一致として一覧に出し、取り消しも再付与もできない", async () => {
+  const configured = GRANTED.id.toUpperCase();
+  process.env.OWNER_USER_IDS = configured;
+  process.env.OWNER_EMAILS = OWNER.email;
+
+  const result = await listAdminPermissions();
+  if (!result.success) throw new Error(result.error);
+  expect(result.admins).toHaveLength(2);
+  expect(result.admins[1]).toEqual({
+    key: configured,
+    name: "付与された人",
+    email: GRANTED.email,
+    kind: "granted_admin",
+    status: "id_mismatch",
+  });
+
+  const denied = rejected("付与された管理者ではないため変更できません");
+  expect(await revokeAdmin(configured)).toEqual(denied);
+  expect(await restoreAdmin(configured)).toEqual(denied);
+});

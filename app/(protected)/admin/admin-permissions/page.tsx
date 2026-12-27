@@ -15,6 +15,7 @@ const STATUS_BADGES = {
   active: { label: "有効", variant: "secondary" },
   revoked: { label: "取り消し済み", variant: "destructive" },
   not_found: { label: "アカウントなし", variant: "outline" },
+  id_mismatch: { label: "設定値の不一致", variant: "outline" },
 } as const;
 
 export default async function AdminPermissionsPage() {
@@ -62,6 +63,8 @@ export default async function AdminPermissionsPage() {
             <tbody>
               {result.admins.map((admin) => {
                 const status = STATUS_BADGES[admin.status];
+                const isLinkedToAccount =
+                  admin.status === "active" || admin.status === "revoked";
                 return (
                   <tr
                     key={admin.key}
@@ -69,6 +72,11 @@ export default async function AdminPermissionsPage() {
                   >
                     <td className="px-4 py-2.5 font-medium">
                       {admin.name ?? "（名前なし）"}
+                      {!isLinkedToAccount && (
+                        <p className="text-xs font-normal text-muted-foreground break-all">
+                          設定値: {admin.key}
+                        </p>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-muted-foreground">
                       {admin.email ?? "—"}
@@ -80,8 +88,7 @@ export default async function AdminPermissionsPage() {
                       <Badge variant={status.variant}>{status.label}</Badge>
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      {admin.kind === "granted_admin" &&
-                      admin.status !== "not_found" ? (
+                      {admin.kind === "granted_admin" && isLinkedToAccount ? (
                         <AdminPermissionButton
                           userId={admin.key}
                           userName={admin.name ?? admin.email ?? "このユーザー"}

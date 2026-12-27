@@ -16,6 +16,8 @@ export type FakeAdminState = {
     [key: string]: unknown;
   }[];
   profiles: { id: string; name: string }[];
+  /** 1回の問い合わせで返る行数の上限 */
+  maxRows?: number;
   /** テーブルへの問い合わせをすべて失敗させる */
   dbError: FakeError | null;
   /** Auth 管理 API をすべて失敗させる */
@@ -59,17 +61,39 @@ export function fakeSessionClient(state: FakeAdminState) {
 }
 
 export function fakeServiceClient(state: FakeAdminState) {
-  const db = createFakePostgrest({
-    admin_permission_revocations: state.revocations,
-    public_user_profiles: state.profiles,
-  });
+  const db = createFakePostgrest(
+    {
+      admin_permission_revocations: state.revocations,
+      public_user_profiles: state.profiles,
+    },
+    { maxRows: state.maxRows },
+  );
   return {
     from: (table: string) =>
       state.dbError ? failingQuery(state.dbError) : db.from(table as never),
-    rpc: async (_name: string, { user_email }: { user_email: string }) => ({
-      data: state.authUsers.filter((user) => user.email === user_email),
-      error: state.dbError,
-    }),
+    rpc: async (name: string, args: Record<string, unknown>) => {
+      // PostgREST は、名前と引数名の組が一致する関数がないと失敗する
+      if (
+        name !== "get_user_by_email" ||
+        Object.keys(args).join() !== "user_email"
+      ) {
+        return {
+          data: null,
+          error: {
+            code: "PGRST202",
+            message: `Could not find the function ${name}`,
+          },
+        };
+      }
+      return state.dbError
+        ? { data: null, error: state.dbError }
+        : {
+            data: state.authUsers.filter(
+              (user) => user.email === args.user_email,
+            ),
+            error: null,
+          };
+    },
     auth: {
       admin: {
         getUserById: async (id: string) => {

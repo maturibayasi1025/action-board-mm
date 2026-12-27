@@ -1,4 +1,5 @@
 import "server-only";
+import { fetchAllRows, fetchByIdChunks } from "@/lib/supabase/fetch-all-rows";
 import { createServiceClient } from "@/lib/supabase/server";
 import {
   type AdminKind,
@@ -12,13 +13,16 @@ import { z } from "zod";
 // ここの関数は操作者の権限を確かめない。必ず確認済みの Server Action から呼ぶこと。
 
 export type AdminPermissionRow = {
-  /** user_id。アカウントが見つからないときは環境変数の値 */
+  /** user_id。環境変数の値と一致するアカウントがないときは、その設定値 */
   key: string;
   name: string | null;
   email: string | null;
   kind: AdminKind;
-  /** not_found: 環境変数にあるが、一致するアカウントがない */
-  status: "active" | "revoked" | "not_found";
+  /**
+   * not_found: 環境変数にあるが、アカウントがない
+   * id_mismatch: アカウントはあるが、設定値の書き方が違う（大文字など）ため権限が付いていない
+   */
+  status: "active" | "revoked" | "not_found" | "id_mismatch";
 };
 
 export type AdminPermissionResult =
@@ -41,63 +45,78 @@ async function fetchAuthUserByEmail(email: string): Promise<AuthUser | null> {
   return data[0] ?? null;
 }
 
+async function fetchNames(userIds: string[]): Promise<Map<string, string>> {
+  const supabase = await createServiceClient();
+  const profiles = await fetchByIdChunks(userIds, async (chunk) => ({
+    data: await fetchAllRows((from, to) =>
+      supabase
+        .from("public_user_profiles")
+        .select("id, name")
+        .in("id", chunk)
+        .order("id")
+        .range(from, to),
+    ),
+    error: null,
+  }));
+  return new Map(profiles.map(({ id, name }) => [id, name]));
+}
+
 export async function fetchAdminPermissions(): Promise<AdminPermissionRow[]> {
   const { userIds, emails } = getConfiguredAdmins();
   const entries = await Promise.all([
-    ...emails.map(async (email) => ({
-      key: email,
+    ...emails.map(async (value) => ({
+      value,
       kind: "existing_owner" as const,
-      user: await fetchAuthUserByEmail(email),
+      user: await fetchAuthUserByEmail(value),
     })),
-    ...userIds.map(async (id) => ({
-      key: id,
+    ...userIds.map(async (value) => ({
+      value,
       kind: "granted_admin" as const,
-      user: uuidSchema.safeParse(id).success ? await fetchAuthUser(id) : null,
+      user: uuidSchema.safeParse(value).success
+        ? await fetchAuthUser(value)
+        : null,
     })),
   ]);
 
-  // ID とメールの両方で載る人は、user_id で1人にまとめる
-  const users = new Map<string, AuthUser>();
-  const notFound = new Map<string, AdminPermissionRow>();
-  for (const { key, kind, user } of entries) {
-    if (user) {
-      users.set(user.id, user);
-    } else {
-      notFound.set(key, {
-        key,
-        name: null,
-        email: kind === "existing_owner" ? key : null,
+  const foundIds = new Set<string>();
+  for (const { user } of entries) {
+    if (user) foundIds.add(user.id);
+  }
+  const [revoked, names] = await Promise.all([
+    fetchRevokedUserIds(Array.from(foundIds)),
+    fetchNames(Array.from(foundIds)),
+  ]);
+
+  // ID とメールの両方で載る人は、user_id で1行にまとめる
+  const admins = new Map<string, AdminPermissionRow>();
+  // 権限につながっていない設定値は、間違いに気づけるよう設定値ごとに1行出す
+  const unmatched = new Map<string, AdminPermissionRow>();
+  for (const { value, kind: configuredKind, user } of entries) {
+    const kind = user && getAdminKind(user);
+    if (user && kind) {
+      const isRevoked = kind === "granted_admin" && revoked.has(user.id);
+      admins.set(user.id, {
+        key: user.id,
+        name: names.get(user.id) ?? null,
+        email: user.email,
         kind,
-        status: "not_found",
+        status: isRevoked ? "revoked" : "active",
+      });
+    } else {
+      unmatched.set(value, {
+        key: value,
+        name: user ? (names.get(user.id) ?? null) : null,
+        email: user
+          ? user.email
+          : configuredKind === "existing_owner"
+            ? value
+            : null,
+        kind: configuredKind,
+        status: user ? "id_mismatch" : "not_found",
       });
     }
   }
-
-  const foundIds = Array.from(users.keys());
-  const supabase = await createServiceClient();
-  const [revoked, profiles] = await Promise.all([
-    fetchRevokedUserIds(foundIds),
-    supabase.from("public_user_profiles").select("id, name").in("id", foundIds),
-  ]);
-  if (profiles.error) {
-    throw profiles.error;
-  }
-  const names = new Map(profiles.data.map(({ id, name }) => [id, name]));
-
-  const rows: AdminPermissionRow[] = [];
-  for (const user of Array.from(users.values())) {
-    const kind = getAdminKind(user);
-    if (!kind) continue;
-    rows.push({
-      key: user.id,
-      name: names.get(user.id) ?? null,
-      email: user.email,
-      kind,
-      status:
-        kind === "granted_admin" && revoked.has(user.id) ? "revoked" : "active",
-    });
-  }
-  return [...rows, ...Array.from(notFound.values())];
+  return [...Array.from(admins.values()), ...Array.from(unmatched.values())];
 }
 
 async function findChangeableTarget(

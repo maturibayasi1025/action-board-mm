@@ -1,4 +1,5 @@
 import "server-only";
+import { DEFAULT_IN_CHUNK_SIZE } from "@/lib/supabase/fetch-all-rows";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 
 /**
@@ -38,24 +39,41 @@ export function getAdminKind(user: AdminIdentity): AdminKind | null {
 
 /**
  * 指定した user_id のうち、取り消し中のものを返す。
+ * 返却行数の上限で結果が切れても取りこぼさないよう、見つかった人を除いて、該当なしになるまで問い合わせる。
  * @throws 読めなかったとき。安全側の扱いは呼び出し側が決める
  */
 export async function fetchRevokedUserIds(
   userIds: string[],
 ): Promise<Set<string>> {
+  const revoked = new Set<string>();
   if (userIds.length === 0) {
-    return new Set();
+    return revoked;
   }
   const supabase = await createServiceClient();
-  const { data, error } = await supabase
-    .from("admin_permission_revocations")
-    .select("user_id")
-    .in("user_id", userIds)
-    .is("restored_at", null);
-  if (error) {
-    throw error;
+  for (let i = 0; i < userIds.length; i += DEFAULT_IN_CHUNK_SIZE) {
+    // DB は小文字で返す。書き方が違うと除外できず、終わらなくなる
+    let remaining = userIds
+      .slice(i, i + DEFAULT_IN_CHUNK_SIZE)
+      .map((id) => id.toLowerCase());
+    while (remaining.length > 0) {
+      const { data, error } = await supabase
+        .from("admin_permission_revocations")
+        .select("user_id")
+        .in("user_id", remaining)
+        .is("restored_at", null);
+      if (error) {
+        throw error;
+      }
+      if (data.length === 0) {
+        break;
+      }
+      for (const row of data) {
+        revoked.add(row.user_id);
+      }
+      remaining = remaining.filter((id) => !revoked.has(id));
+    }
   }
-  return new Set(data.map((row) => row.user_id));
+  return revoked;
 }
 
 /** エラー本文にはメールや ID が入りうるので、種類が分かる値だけを残す */
