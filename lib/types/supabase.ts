@@ -77,6 +77,36 @@ export type Database = {
           },
         ];
       };
+      admin_permission_revocations: {
+        Row: {
+          email: string | null;
+          id: string;
+          restored_at: string | null;
+          restored_by: string | null;
+          revoked_at: string;
+          revoked_by: string;
+          user_id: string;
+        };
+        Insert: {
+          email?: string | null;
+          id?: string;
+          restored_at?: string | null;
+          restored_by?: string | null;
+          revoked_at?: string;
+          revoked_by: string;
+          user_id: string;
+        };
+        Update: {
+          email?: string | null;
+          id?: string;
+          restored_at?: string | null;
+          restored_by?: string | null;
+          revoked_at?: string;
+          revoked_by?: string;
+          user_id?: string;
+        };
+        Relationships: [];
+      };
       award_questions: {
         Row: {
           created_at: string;
