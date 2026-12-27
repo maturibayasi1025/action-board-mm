@@ -72,8 +72,9 @@ export async function fetchAdminPermissions(): Promise<AdminPermissionRow[]> {
     ...userIds.map(async (value) => ({
       value,
       kind: "granted_admin" as const,
+      // Auth の取得は小文字の ID しか受け付けない。設定値との一致は、あとで元の値のまま確かめる
       user: uuidSchema.safeParse(value).success
-        ? await fetchAuthUser(value)
+        ? await fetchAuthUser(value.toLowerCase())
         : null,
     })),
   ]);

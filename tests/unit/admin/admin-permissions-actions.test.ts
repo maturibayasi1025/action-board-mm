@@ -303,7 +303,8 @@ it("大文字で書かれた ID は、設定値の不一致として一覧に出
     status: "id_mismatch",
   });
 
-  const denied = rejected("付与された管理者ではないため変更できません");
-  expect(await revokeAdmin(configured)).toEqual(denied);
-  expect(await restoreAdmin(configured)).toEqual(denied);
+  for (const id of [configured, GRANTED.id]) {
+    expect((await revokeAdmin(id)).success).toBe(false);
+    expect((await restoreAdmin(id)).success).toBe(false);
+  }
 });

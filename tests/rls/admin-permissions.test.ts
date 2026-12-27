@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   listAdminPermissions,
   restoreAdmin,
@@ -172,6 +173,26 @@ describe("管理者権限の取り消しと再付与（ローカル DB）", () =
       name: "テストユーザー",
       email: owner.user.email,
     });
+  });
+
+  it("権限につながっていない設定値も、実際の Auth で確かめて一覧に出す", async () => {
+    signInAs(owner);
+    const uppercaseId = member.user.userId.toUpperCase();
+    const missingId = randomUUID();
+    process.env.OWNER_USER_IDS = `${uppercaseId},${missingId}`;
+
+    const result = await listAdminPermissions();
+    if (!result.success) throw new Error(result.error);
+    expect(
+      result.admins.slice(-2).map(({ key, email, status }) => ({
+        key,
+        email,
+        status,
+      })),
+    ).toEqual([
+      { key: uppercaseId, email: member.user.email, status: "id_mismatch" },
+      { key: missingId, email: null, status: "not_found" },
+    ]);
   });
 
   it("既存の経営者、自分自身、OWNER_USER_IDS にいない人は取り消せない", async () => {

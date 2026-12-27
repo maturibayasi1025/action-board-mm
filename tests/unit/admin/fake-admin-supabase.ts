@@ -100,10 +100,11 @@ export function fakeServiceClient(state: FakeAdminState) {
           if (state.authError) {
             return { data: { user: null }, error: state.authError };
           }
-          const user = state.authUsers.find(
-            // Postgres の uuid と同じく大文字・小文字を区別しない
-            (candidate) => candidate.id === id.toLowerCase(),
-          );
+          // 本物のライブラリも、小文字の uuid でないと問い合わせずに例外を投げる
+          if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+            throw new Error("Expected parameter to be UUID but is not");
+          }
+          const user = state.authUsers.find((candidate) => candidate.id === id);
           return user
             ? { data: { user }, error: null }
             : {
