@@ -1,0 +1,174 @@
+import {
+  listAdminPermissions,
+  restoreAdmin,
+  revokeAdmin,
+} from "@/app/(protected)/admin/admin-permissions/actions";
+import {
+  adminDeleteUser,
+  adminSuspendUser,
+} from "@/app/(protected)/admin/users-and-companies/actions";
+import { createClient, createServiceClient } from "@/lib/supabase/server";
+import { isOwner, isUserIdOwner, requireOwner } from "@/lib/utils/isOwner";
+import { adminClient, cleanupTestUser, createTestUser } from "./utils";
+
+// 判定と操作の問い合わせを、実際のローカル DB と Auth に投げて確かめる
+jest.mock("@/lib/supabase/server", () => ({
+  createClient: jest.fn(),
+  createServiceClient: jest.fn(),
+}));
+jest.mock("next/cache", () => ({ revalidatePath: jest.fn() }));
+
+type Account = Awaited<ReturnType<typeof createTestUser>>;
+
+const originalEnv = process.env;
+let owner: Account;
+let granted: Account;
+let ownerInBoth: Account;
+let member: Account;
+
+function signInAs(account: Account) {
+  jest.mocked(createClient).mockResolvedValue(account.client as never);
+}
+
+async function historyOf(account: Account) {
+  const { data, error } = await adminClient
+    .from("admin_permission_revocations")
+    .select("email, revoked_by, restored_by, restored_at")
+    .eq("user_id", account.user.userId)
+    .order("revoked_at");
+  if (error) throw error;
+  return data;
+}
+
+beforeEach(async () => {
+  jest.mocked(createServiceClient).mockResolvedValue(adminClient);
+  [owner, granted, ownerInBoth, member] = await Promise.all([
+    createTestUser(),
+    createTestUser(),
+    createTestUser(),
+    createTestUser(),
+  ]);
+  process.env = {
+    ...originalEnv,
+    OWNER_EMAILS: `${owner.user.email},${ownerInBoth.user.email}`,
+    OWNER_USER_IDS: `${granted.user.userId},${ownerInBoth.user.userId}`,
+  };
+});
+
+afterEach(async () => {
+  process.env = originalEnv;
+  const { data } = await adminClient
+    .from("private_users")
+    .select("id")
+    .in(
+      "id",
+      [owner, granted, ownerInBoth, member].map(({ user }) => user.userId),
+    );
+  await Promise.all((data ?? []).map(({ id }) => cleanupTestUser(id)));
+});
+
+describe("管理者権限の取り消しと再付与（ローカル DB）", () => {
+  it("取り消すと次の判定から拒否され、再付与で戻り、二重に操作しても履歴が壊れない", async () => {
+    const targetId = granted.user.userId;
+    signInAs(granted);
+    expect(await isOwner()).toBe(true);
+
+    signInAs(owner);
+    // 同時に押された場合も、取り消し中の行は1件だけになる
+    expect(
+      await Promise.all([revokeAdmin(targetId), revokeAdmin(targetId)]),
+    ).toEqual([{ success: true }, { success: true }]);
+    expect(await revokeAdmin(targetId)).toEqual({ success: true });
+    expect(await historyOf(granted)).toEqual([
+      {
+        email: granted.user.email,
+        revoked_by: owner.user.userId,
+        restored_by: null,
+        restored_at: null,
+      },
+    ]);
+
+    signInAs(granted);
+    expect(await isOwner()).toBe(false);
+    await expect(requireOwner()).rejects.toThrow("経営者権限が必要です");
+    expect((await restoreAdmin(targetId)).success).toBe(false);
+
+    signInAs(owner);
+    expect(await restoreAdmin(targetId)).toEqual({ success: true });
+    const restored = await historyOf(granted);
+    expect(restored).toHaveLength(1);
+    expect(restored[0].restored_by).toBe(owner.user.userId);
+    expect(restored[0].restored_at).not.toBeNull();
+
+    // 2回目の再付与は、最初の記録を書き換えない
+    signInAs(ownerInBoth);
+    expect(await restoreAdmin(targetId)).toEqual({ success: true });
+    expect(await historyOf(granted)).toEqual(restored);
+
+    signInAs(granted);
+    expect(await isOwner()).toBe(true);
+
+    signInAs(owner);
+    expect(await revokeAdmin(targetId)).toEqual({ success: true });
+    expect(await historyOf(granted)).toHaveLength(2);
+    signInAs(granted);
+    expect(await isOwner()).toBe(false);
+  });
+
+  it("一覧の区分と状態が、実際のアカウントと取り消しに一致する", async () => {
+    signInAs(owner);
+    await revokeAdmin(granted.user.userId);
+
+    const result = await listAdminPermissions();
+    if (!result.success) throw new Error(result.error);
+    expect(
+      result.admins.map(({ key, kind, status }) => [key, kind, status]),
+    ).toEqual([
+      [owner.user.userId, "existing_owner", "active"],
+      [ownerInBoth.user.userId, "existing_owner", "active"],
+      [granted.user.userId, "granted_admin", "revoked"],
+    ]);
+    expect(result.admins[0]).toMatchObject({
+      name: "テストユーザー",
+      email: owner.user.email,
+    });
+  });
+
+  it("既存の経営者、自分自身、OWNER_USER_IDS にいない人は取り消せない", async () => {
+    signInAs(owner);
+    for (const target of [ownerInBoth, owner, member]) {
+      expect((await revokeAdmin(target.user.userId)).success).toBe(false);
+      expect(await historyOf(target)).toEqual([]);
+    }
+  });
+
+  it("付与された管理者は、取り消し中だけ停止・削除できる", async () => {
+    signInAs(owner);
+    const targetId = granted.user.userId;
+    expect(await adminSuspendUser(targetId)).toEqual({
+      success: false,
+      error: "経営者アカウントは停止できません",
+    });
+    expect(await adminDeleteUser(targetId)).toEqual({
+      success: false,
+      error: "経営者アカウントは削除できません",
+    });
+
+    await revokeAdmin(targetId);
+    expect(await adminSuspendUser(targetId)).toEqual({ success: true });
+    expect(await adminDeleteUser(targetId)).toEqual({ success: true });
+
+    // 削除後も記録は残り、存在しないユーザーは保護しない
+    expect(await historyOf(granted)).toHaveLength(1);
+    expect(await isUserIdOwner(targetId)).toBe(false);
+  });
+
+  it("既存の経営者は停止・削除できない", async () => {
+    signInAs(owner);
+    const targetId = ownerInBoth.user.userId;
+    expect((await adminSuspendUser(targetId)).success).toBe(false);
+    expect((await adminDeleteUser(targetId)).success).toBe(false);
+    const { data } = await adminClient.auth.admin.getUserById(targetId);
+    expect(data.user?.id).toBe(targetId);
+  });
+});

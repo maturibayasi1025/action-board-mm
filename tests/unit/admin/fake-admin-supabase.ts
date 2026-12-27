@@ -1,0 +1,97 @@
+import type { createClient, createServiceClient } from "@/lib/supabase/server";
+import { createFakePostgrest } from "../survey/fake-postgrest";
+
+type FakeUser = { id: string; email?: string };
+type FakeError = { message: string; code?: string; status?: number };
+
+/** 管理者権限の判定と操作が使う範囲だけの Supabase。値はテストの途中で書き換えてよい */
+export type FakeAdminState = {
+  /** ログイン中のユーザー */
+  currentUser: FakeUser | null;
+  /** Auth に登録されているユーザー */
+  authUsers: FakeUser[];
+  revocations: {
+    user_id: string;
+    restored_at: string | null;
+    [key: string]: unknown;
+  }[];
+  profiles: { id: string; name: string }[];
+  /** テーブルへの問い合わせをすべて失敗させる */
+  dbError: FakeError | null;
+  /** Auth 管理 API をすべて失敗させる */
+  authError: FakeError | null;
+};
+
+export function newFakeAdminState(
+  overrides: Partial<FakeAdminState> = {},
+): FakeAdminState {
+  return {
+    currentUser: null,
+    authUsers: [],
+    revocations: [],
+    profiles: [],
+    dbError: null,
+    authError: null,
+    ...overrides,
+  };
+}
+
+/** どんな問い合わせを組み立てても、最後に error を返す */
+function failingQuery(error: FakeError): unknown {
+  return new Proxy(
+    {},
+    {
+      get: (_target, key) =>
+        key === "then"
+          ? (resolve: (value: unknown) => void) =>
+              resolve({ data: null, error })
+          : () => failingQuery(error),
+    },
+  );
+}
+
+export function fakeSessionClient(state: FakeAdminState) {
+  return {
+    auth: {
+      getUser: async () => ({ data: { user: state.currentUser }, error: null }),
+    },
+  } as unknown as Awaited<ReturnType<typeof createClient>>;
+}
+
+export function fakeServiceClient(state: FakeAdminState) {
+  const db = createFakePostgrest({
+    admin_permission_revocations: state.revocations,
+    public_user_profiles: state.profiles,
+  });
+  return {
+    from: (table: string) =>
+      state.dbError ? failingQuery(state.dbError) : db.from(table as never),
+    rpc: async (_name: string, { user_email }: { user_email: string }) => ({
+      data: state.authUsers.filter((user) => user.email === user_email),
+      error: state.dbError,
+    }),
+    auth: {
+      admin: {
+        getUserById: async (id: string) => {
+          if (state.authError) {
+            return { data: { user: null }, error: state.authError };
+          }
+          const user = state.authUsers.find(
+            // Postgres の uuid と同じく大文字・小文字を区別しない
+            (candidate) => candidate.id === id.toLowerCase(),
+          );
+          return user
+            ? { data: { user }, error: null }
+            : {
+                data: { user: null },
+                error: {
+                  message: "User not found",
+                  code: "user_not_found",
+                  status: 404,
+                },
+              };
+        },
+      },
+    },
+  } as unknown as Awaited<ReturnType<typeof createServiceClient>>;
+}
