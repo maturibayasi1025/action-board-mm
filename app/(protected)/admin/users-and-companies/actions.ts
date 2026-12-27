@@ -581,7 +581,13 @@ export async function cancelInvitation(
   }
 }
 
-async function assertSuspendTarget(
+/** 大文字や括弧付きなど、Postgres が同じ uuid とみなす書き方の違いを無視して比べる */
+function isSameUserId(a: string, b: string): boolean {
+  const normalize = (id: string) => id.replace(/[{}-]/g, "").toLowerCase();
+  return normalize(a) === normalize(b);
+}
+
+async function assertOperator(
   targetUserId: string,
 ): Promise<{ operatorId: string } | { error: string }> {
   await requireOwner();
@@ -592,13 +598,23 @@ async function assertSuspendTarget(
   if (!operator?.id) {
     return { error: "ログインが必要です" };
   }
-  if (targetUserId === operator.id) {
+  if (isSameUserId(targetUserId, operator.id)) {
     return { error: "自分自身は停止できません" };
+  }
+  return { operatorId: operator.id };
+}
+
+async function assertSuspendTarget(
+  targetUserId: string,
+): Promise<{ operatorId: string } | { error: string }> {
+  const gate = await assertOperator(targetUserId);
+  if ("error" in gate) {
+    return gate;
   }
   if (await isUserIdOwner(targetUserId)) {
     return { error: "経営者アカウントは停止できません" };
   }
-  return { operatorId: operator.id };
+  return gate;
 }
 
 /**
@@ -648,12 +664,13 @@ export async function adminSuspendUser(
 
 /**
  * 経営者が停止ユーザーを再開する。
+ * 取り消し中に停止した人へ権限を再付与すると保護対象に戻るので、管理者の保護は掛けない。
  */
 export async function adminUnsuspendUser(
   targetUserId: string,
 ): Promise<{ success: true } | { success: false; error: string }> {
   try {
-    const gate = await assertSuspendTarget(targetUserId);
+    const gate = await assertOperator(targetUserId);
     if ("error" in gate) {
       return { success: false, error: gate.error };
     }

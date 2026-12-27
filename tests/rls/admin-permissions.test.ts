@@ -6,10 +6,16 @@ import {
 import {
   adminDeleteUser,
   adminSuspendUser,
+  adminUnsuspendUser,
 } from "@/app/(protected)/admin/users-and-companies/actions";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { isOwner, isUserIdOwner, requireOwner } from "@/lib/utils/isOwner";
-import { adminClient, cleanupTestUser, createTestUser } from "./utils";
+import {
+  adminClient,
+  cleanupTestUser,
+  createTestUser,
+  getAnonClient,
+} from "./utils";
 
 // 判定と操作の問い合わせを、実際のローカル DB と Auth に投げて確かめる
 jest.mock("@/lib/supabase/server", () => ({
@@ -40,6 +46,39 @@ async function historyOf(account: Account) {
   return data;
 }
 
+async function suspensionOf(account: Account) {
+  const { data, error } = await adminClient
+    .from("private_users")
+    .select("suspended_at")
+    .eq("id", account.user.userId)
+    .single();
+  if (error) throw error;
+  const auth = await adminClient.auth.admin.getUserById(account.user.userId);
+  if (auth.error) throw auth.error;
+  return {
+    suspended: data.suspended_at !== null,
+    // API は返すが、ライブラリの型には無い
+    banned: Boolean((auth.data.user as { banned_until?: string }).banned_until),
+  };
+}
+
+const NOT_SUSPENDED = { suspended: false, banned: false };
+const SUSPENDED = { suspended: true, banned: true };
+
+async function expectProtected(account: Account) {
+  const targetId = account.user.userId;
+  expect(await adminSuspendUser(targetId)).toEqual({
+    success: false,
+    error: "経営者アカウントは停止できません",
+  });
+  expect(await adminDeleteUser(targetId)).toEqual({
+    success: false,
+    error: "経営者アカウントは削除できません",
+  });
+  // アカウントが残っていて、停止もされていない
+  expect(await suspensionOf(account)).toEqual(NOT_SUSPENDED);
+}
+
 beforeEach(async () => {
   jest.mocked(createServiceClient).mockResolvedValue(adminClient);
   [owner, granted, ownerInBoth, member] = await Promise.all([
@@ -57,14 +96,15 @@ beforeEach(async () => {
 
 afterEach(async () => {
   process.env = originalEnv;
-  const { data } = await adminClient
+  const { data, error } = await adminClient
     .from("private_users")
     .select("id")
     .in(
       "id",
       [owner, granted, ownerInBoth, member].map(({ user }) => user.userId),
     );
-  await Promise.all((data ?? []).map(({ id }) => cleanupTestUser(id)));
+  if (error) throw error;
+  await Promise.all(data.map(({ id }) => cleanupTestUser(id)));
 });
 
 describe("管理者権限の取り消しと再付与（ローカル DB）", () => {
@@ -145,30 +185,110 @@ describe("管理者権限の取り消しと再付与（ローカル DB）", () =
   it("付与された管理者は、取り消し中だけ停止・削除できる", async () => {
     signInAs(owner);
     const targetId = granted.user.userId;
-    expect(await adminSuspendUser(targetId)).toEqual({
-      success: false,
-      error: "経営者アカウントは停止できません",
-    });
-    expect(await adminDeleteUser(targetId)).toEqual({
-      success: false,
-      error: "経営者アカウントは削除できません",
-    });
+    await expectProtected(granted);
 
     await revokeAdmin(targetId);
     expect(await adminSuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(granted)).toEqual(SUSPENDED);
     expect(await adminDeleteUser(targetId)).toEqual({ success: true });
 
-    // 削除後も記録は残り、存在しないユーザーは保護しない
-    expect(await historyOf(granted)).toHaveLength(1);
+    // 取得に失敗しても user は null になるので、存在しないことをエラーの種類で確かめる
+    const deleted = await adminClient.auth.admin.getUserById(targetId);
+    expect(deleted.error?.code).toBe("user_not_found");
     expect(await isUserIdOwner(targetId)).toBe(false);
+    // 削除後も取り消しの記録は残る
+    expect(await historyOf(granted)).toHaveLength(1);
   });
 
   it("既存の経営者は停止・削除できない", async () => {
     signInAs(owner);
-    const targetId = ownerInBoth.user.userId;
-    expect((await adminSuspendUser(targetId)).success).toBe(false);
-    expect((await adminDeleteUser(targetId)).success).toBe(false);
-    const { data } = await adminClient.auth.admin.getUserById(targetId);
-    expect(data.user?.id).toBe(targetId);
+    await expectProtected(ownerInBoth);
+  });
+
+  it("取り消し中に停止した人は、先に再付与しても再開でき、その後は再び保護される", async () => {
+    signInAs(owner);
+    const targetId = granted.user.userId;
+    expect(await revokeAdmin(targetId)).toEqual({ success: true });
+    expect(await adminSuspendUser(targetId)).toEqual({ success: true });
+    expect(await restoreAdmin(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(granted)).toEqual(SUSPENDED);
+
+    expect(await adminUnsuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(granted)).toEqual(NOT_SUSPENDED);
+    const { email, password } = granted.user;
+    const login = await getAnonClient().auth.signInWithPassword({
+      email,
+      password,
+    });
+    expect(login.error).toBeNull();
+
+    await expectProtected(granted);
+  });
+
+  it("停止の確認と停止の書き込みの間に再付与されても、再開できる", async () => {
+    signInAs(owner);
+    const targetId = granted.user.userId;
+    await revokeAdmin(targetId);
+
+    // 停止の書き込みの直前に、再付与を割り込ませる
+    let interrupted = false;
+    const from = adminClient.from.bind(adminClient);
+    const spy = jest.spyOn(adminClient, "from").mockImplementation(((
+      table: "private_users",
+    ) => {
+      const query = from(table);
+      if (table !== "private_users" || interrupted) return query;
+      interrupted = true;
+      return {
+        update: (values: { suspended_at: string }) => ({
+          eq: async (column: "id", id: string) => {
+            expect(await restoreAdmin(targetId)).toEqual({ success: true });
+            return query.update(values).eq(column, id);
+          },
+        }),
+      };
+    }) as never);
+    try {
+      expect(await adminSuspendUser(targetId)).toEqual({ success: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(interrupted).toBe(true);
+    expect(await isUserIdOwner(targetId)).toBe(true);
+    expect(await suspensionOf(granted)).toEqual(SUSPENDED);
+
+    expect(await adminUnsuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(granted)).toEqual(NOT_SUSPENDED);
+  });
+
+  it("停止と再付与を同時に実行しても、再開できる", async () => {
+    signInAs(owner);
+    const targetId = granted.user.userId;
+    await revokeAdmin(targetId);
+    const [, restored] = await Promise.all([
+      adminSuspendUser(targetId),
+      restoreAdmin(targetId),
+    ]);
+    expect(restored).toEqual({ success: true });
+
+    expect(await adminUnsuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(granted)).toEqual(NOT_SUSPENDED);
+  });
+
+  it("再開も、管理者でない人と、自分自身への操作は拒否される", async () => {
+    signInAs(member);
+    expect(await adminUnsuspendUser(granted.user.userId)).toEqual({
+      success: false,
+      error: "経営者権限が必要です",
+    });
+
+    signInAs(owner);
+    const ownId = owner.user.userId;
+    for (const id of [ownId, ownId.toUpperCase(), `{${ownId}}`]) {
+      expect(await adminUnsuspendUser(id)).toEqual({
+        success: false,
+        error: "自分自身は停止できません",
+      });
+    }
   });
 });
