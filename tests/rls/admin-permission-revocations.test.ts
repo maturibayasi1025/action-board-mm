@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "@jest/globals";
+import { Client } from "pg";
 import {
   adminClient,
   cleanupTestUser,
@@ -17,6 +18,47 @@ const NOT_NULL_VIOLATION = "23502";
 const UNIQUE_VIOLATION = "23505";
 const CHECK_VIOLATION = "23514";
 
+const TABLE_PRIVILEGES = [
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "TRUNCATE",
+  "REFERENCES",
+  "TRIGGER",
+];
+// 列単位で付与できるのはこの4つだけ
+const COLUMN_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+
+/**
+ * ロールがテーブル単位・列単位で持つ権限を、カタログから調べる（PUBLIC や継承による権限も含む）。
+ * API の拒否だけでは、UPDATE や DELETE が誤って付与されても、絞り込みに要る SELECT がないための拒否と見分けられない。
+ */
+async function fetchPrivileges(role: string) {
+  const url = process.env.DATABASE_URL;
+  if (!url) {
+    throw new Error("DATABASE_URL が必要です（ローカル Supabase の接続先）");
+  }
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)) {
+    throw new Error("ローカル以外のデータベースには接続しません");
+  }
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try {
+    const { rows } = await client.query<{ table: string[]; column: string[] }>(
+      `SELECT
+         ARRAY(SELECT p FROM unnest($3::text[]) AS p
+               WHERE has_table_privilege($1, $2, p)) AS "table",
+         ARRAY(SELECT p FROM unnest($4::text[]) AS p
+               WHERE has_any_column_privilege($1, $2, p)) AS "column"`,
+      [role, `public.${TABLE}`, TABLE_PRIVILEGES, COLUMN_PRIVILEGES],
+    );
+    return rows[0];
+  } finally {
+    await client.end();
+  }
+}
+
 // service_role にも DELETE が無いので、行は後片付けできない。毎回新しい user_id を使う。
 describe("admin_permission_revocations の権限と制約", () => {
   let member: Awaited<ReturnType<typeof createTestUser>>;
@@ -32,7 +74,11 @@ describe("admin_permission_revocations の権限と制約", () => {
   describe.each([
     ["anon", () => getAnonClient()],
     ["authenticated", () => member.client],
-  ])("%s", (_role, getClient) => {
+  ])("%s", (role, getClient) => {
+    it("テーブル単位でも列単位でも、権限を1つも持たない", async () => {
+      expect(await fetchPrivileges(role)).toEqual({ table: [], column: [] });
+    });
+
     it("読めない", async () => {
       const { data, error } = await getClient().from(TABLE).select("id");
       expect(error).toMatchObject(TABLE_PERMISSION_DENIED);
@@ -71,6 +117,14 @@ describe("admin_permission_revocations の権限と制約", () => {
   });
 
   describe("service_role", () => {
+    it("持つ権限は SELECT・INSERT・UPDATE だけ", async () => {
+      const granted = ["SELECT", "INSERT", "UPDATE"];
+      expect(await fetchPrivileges("service_role")).toEqual({
+        table: granted,
+        column: granted,
+      });
+    });
+
     it("追加・参照・更新できるが、削除できない", async () => {
       const userId = randomUUID();
       const restoredBy = randomUUID();
@@ -117,8 +171,12 @@ describe("admin_permission_revocations の権限と制約", () => {
       const first = await adminClient.from(TABLE).insert(row);
       expect(first.error).toBeNull();
 
-      const duplicate = await adminClient.from(TABLE).insert(row);
-      expect(duplicate.error?.code).toBe(UNIQUE_VIOLATION);
+      // 操作者が同じでも違っても、同じ人の取り消し中の行は増やせない
+      const sameUserByAnother = { ...row, revoked_by: randomUUID() };
+      for (const duplicate of [row, sameUserByAnother]) {
+        const { error } = await adminClient.from(TABLE).insert(duplicate);
+        expect(error?.code).toBe(UNIQUE_VIOLATION);
+      }
 
       const restored = await adminClient
         .from(TABLE)
@@ -131,6 +189,11 @@ describe("admin_permission_revocations の権限と制約", () => {
 
       const again = await adminClient.from(TABLE).insert(row);
       expect(again.error).toBeNull();
+
+      const duplicateAgain = await adminClient
+        .from(TABLE)
+        .insert(sameUserByAnother);
+      expect(duplicateAgain.error?.code).toBe(UNIQUE_VIOLATION);
     });
 
     it("user_id が NULL の行は拒否される", async () => {
@@ -140,7 +203,10 @@ describe("admin_permission_revocations の権限と制約", () => {
         email: "no-user-id@example.com",
         revoked_by: randomUUID(),
       });
-      expect(error?.code).toBe(NOT_NULL_VIOLATION);
+      expect(error).toMatchObject({
+        code: NOT_NULL_VIOLATION,
+        message: expect.stringContaining('"user_id"'),
+      });
     });
 
     it("大文字を含むメールは拒否される", async () => {
