@@ -3,8 +3,8 @@ import { fetchAllRows, fetchByIdChunks } from "@/lib/supabase/fetch-all-rows";
 import { createServiceClient } from "@/lib/supabase/server";
 import {
   type AdminKind,
+  fetchActiveRevocations,
   fetchAuthUser,
-  fetchRevokedUserIds,
   getAdminKind,
   getConfiguredAdmins,
 } from "@/lib/utils/isOwner";
@@ -23,6 +23,8 @@ export type AdminPermissionRow = {
    * id_mismatch: アカウントはあるが、設定値の書き方が違う（大文字など）ため権限が付いていない
    */
   status: "active" | "revoked" | "not_found" | "id_mismatch";
+  /** 取り消し中のとき、その取り消しの行の id。再付与はこの行だけを対象にする */
+  revocationId: string | null;
 };
 
 export type AdminPermissionResult =
@@ -30,6 +32,8 @@ export type AdminPermissionResult =
   | { success: false; error: string };
 
 const UNIQUE_VIOLATION = "23505";
+const STALE_REVOCATION =
+  "取り消しの状態が変わっています。画面を更新して、もう一度確認してください";
 const uuidSchema = z.string().uuid();
 
 type AuthUser = NonNullable<Awaited<ReturnType<typeof fetchAuthUser>>>;
@@ -84,7 +88,7 @@ export async function fetchAdminPermissions(): Promise<AdminPermissionRow[]> {
     if (user) foundIds.add(user.id);
   }
   const [revoked, names] = await Promise.all([
-    fetchRevokedUserIds(Array.from(foundIds)),
+    fetchActiveRevocations(Array.from(foundIds)),
     fetchNames(Array.from(foundIds)),
   ]);
 
@@ -93,15 +97,20 @@ export async function fetchAdminPermissions(): Promise<AdminPermissionRow[]> {
   // 権限につながっていない設定値は、間違いに気づけるよう設定値ごとに1行出す
   const unmatched = new Map<string, AdminPermissionRow>();
   for (const { value, kind: configuredKind, user } of entries) {
-    const kind = user && getAdminKind(user);
+    // 同じ人の別の設定値が有効でも、この設定値そのものが一致しなければ不一致として出す
+    const isMatched =
+      value === (configuredKind === "existing_owner" ? user?.email : user?.id);
+    const kind = user && isMatched ? getAdminKind(user) : null;
     if (user && kind) {
-      const isRevoked = kind === "granted_admin" && revoked.has(user.id);
+      const revocationId =
+        kind === "granted_admin" ? (revoked.get(user.id) ?? null) : null;
       admins.set(user.id, {
         key: user.id,
         name: names.get(user.id) ?? null,
         email: user.email,
         kind,
-        status: isRevoked ? "revoked" : "active",
+        status: revocationId ? "revoked" : "active",
+        revocationId,
       });
     } else {
       unmatched.set(value, {
@@ -114,6 +123,7 @@ export async function fetchAdminPermissions(): Promise<AdminPermissionRow[]> {
             : null,
         kind: configuredKind,
         status: user ? "id_mismatch" : "not_found",
+        revocationId: null,
       });
     }
   }
@@ -166,26 +176,38 @@ export async function revokeAdminPermission(
   return { success: true };
 }
 
-/** 取り消し中の行を閉じて権限を戻す。取り消し中でなければ何も変えずに成功とする */
+/**
+ * 画面で確認した取り消しの行だけを閉じて権限を戻す。
+ * その行がもう取り消し中でなければ、あとからの別の取り消しを巻き込まないよう、何も変えずに失敗とする。
+ */
 export async function restoreAdminPermission(
   operatorId: string,
   targetUserId: string,
+  revocationId: string,
 ): Promise<AdminPermissionResult> {
   const found = await findChangeableTarget(operatorId, targetUserId);
   if ("error" in found) {
     return { success: false, error: found.error };
   }
+  if (!uuidSchema.safeParse(revocationId).success) {
+    return { success: false, error: STALE_REVOCATION };
+  }
   const supabase = await createServiceClient();
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("admin_permission_revocations")
     .update({
       restored_by: operatorId,
       restored_at: new Date().toISOString(),
     })
+    .eq("id", revocationId)
     .eq("user_id", found.target.id)
-    .is("restored_at", null);
+    .is("restored_at", null)
+    .select("id");
   if (error) {
     throw error;
+  }
+  if (data.length === 0) {
+    return { success: false, error: STALE_REVOCATION };
   }
   return { success: true };
 }

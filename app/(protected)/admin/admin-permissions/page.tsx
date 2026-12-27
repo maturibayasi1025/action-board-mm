@@ -92,7 +92,7 @@ export default async function AdminPermissionsPage() {
                         <AdminPermissionButton
                           userId={admin.key}
                           userName={admin.name ?? admin.email ?? "このユーザー"}
-                          isRevoked={admin.status === "revoked"}
+                          revocationId={admin.revocationId}
                         />
                       ) : (
                         <span className="text-xs text-muted-foreground">—</span>

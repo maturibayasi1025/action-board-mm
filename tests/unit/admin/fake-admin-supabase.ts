@@ -11,6 +11,7 @@ export type FakeAdminState = {
   /** Auth に登録されているユーザー */
   authUsers: FakeUser[];
   revocations: {
+    id?: string;
     user_id: string;
     restored_at: string | null;
     [key: string]: unknown;

@@ -55,7 +55,9 @@ beforeEach(() => {
   };
   state = newFakeAdminState({
     authUsers: [OWNER, GRANTED, REVOKED, UPPERCASE],
-    revocations: [{ user_id: REVOKED.id, restored_at: null }],
+    revocations: [
+      { id: "row-revoked", user_id: REVOKED.id, restored_at: null },
+    ],
   });
   jest
     .mocked(createClient)

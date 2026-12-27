@@ -38,14 +38,14 @@ export function getAdminKind(user: AdminIdentity): AdminKind | null {
 }
 
 /**
- * 指定した user_id のうち、取り消し中のものを返す。
+ * 指定した user_id のうち、取り消し中のものを、取り消しの行の id とともに返す（user_id → 行の id）。
  * 返却行数の上限で結果が切れても取りこぼさないよう、見つかった人を除いて、該当なしになるまで問い合わせる。
  * @throws 読めなかったとき。安全側の扱いは呼び出し側が決める
  */
-export async function fetchRevokedUserIds(
+export async function fetchActiveRevocations(
   userIds: string[],
-): Promise<Set<string>> {
-  const revoked = new Set<string>();
+): Promise<Map<string, string>> {
+  const revoked = new Map<string, string>();
   if (userIds.length === 0) {
     return revoked;
   }
@@ -58,7 +58,7 @@ export async function fetchRevokedUserIds(
     while (remaining.length > 0) {
       const { data, error } = await supabase
         .from("admin_permission_revocations")
-        .select("user_id")
+        .select("id, user_id")
         .in("user_id", remaining)
         .is("restored_at", null);
       if (error) {
@@ -68,7 +68,7 @@ export async function fetchRevokedUserIds(
         break;
       }
       for (const row of data) {
-        revoked.add(row.user_id);
+        revoked.set(row.user_id, row.id);
       }
       remaining = remaining.filter((id) => !revoked.has(id));
     }
@@ -104,7 +104,7 @@ export async function isOwner(): Promise<boolean> {
     if (kind !== "granted_admin") {
       return kind === "existing_owner";
     }
-    const revoked = await fetchRevokedUserIds([user.id]);
+    const revoked = await fetchActiveRevocations([user.id]);
     return !revoked.has(user.id);
   } catch (error) {
     logAdminPermissionError("isOwner:", error);
@@ -171,7 +171,7 @@ export async function isUserIdOwner(userId: string): Promise<boolean> {
     if (kind !== "granted_admin") {
       return kind === "existing_owner";
     }
-    const revoked = await fetchRevokedUserIds([user.id]);
+    const revoked = await fetchActiveRevocations([user.id]);
     return !revoked.has(user.id);
   } catch (error) {
     logAdminPermissionError("isUserIdOwner:", error);

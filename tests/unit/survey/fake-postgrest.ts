@@ -64,6 +64,7 @@ export function createFakePostgrest(
     const orders: OrderKey[] = [];
     let range: [number, number] | null = null;
     let headCount = false;
+    let selected = false;
     let single: "single" | "maybeSingle" | null = null;
     let inTooLong = false;
     let invalidUuid = false;
@@ -96,7 +97,11 @@ export function createFakePostgrest(
       let rows = source.filter((row) => filters.every((f) => f(row)));
       if (update) {
         for (const row of rows) Object.assign(row, update);
-        return { data: null, error: null, count: null };
+        return {
+          data: selected ? rows.map((row) => ({ ...row })) : null,
+          error: null,
+          count: null,
+        };
       }
       const total = rows.length;
       if (headCount) {
@@ -140,6 +145,7 @@ export function createFakePostgrest(
     const builder = {
       select: (_columns?: string, options?: { head?: boolean }) => {
         headCount = Boolean(options?.head);
+        selected = true;
         return builder;
       },
       update: (values: Row) => {

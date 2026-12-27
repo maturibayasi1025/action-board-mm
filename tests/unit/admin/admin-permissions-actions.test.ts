@@ -40,6 +40,8 @@ const MEMBER = {
   id: "bbbbbbbb-0000-4000-8000-000000000005",
   email: "member@example.com",
 };
+const REVOCATION_ID = "bbbbbbbb-1111-4000-8000-000000000001";
+const LATER_REVOCATION_ID = "bbbbbbbb-1111-4000-8000-000000000002";
 const DELETED_ID = "bbbbbbbb-0000-4000-8000-000000000006";
 
 const originalEnv = process.env;
@@ -54,7 +56,9 @@ beforeEach(() => {
   state = newFakeAdminState({
     currentUser: OWNER,
     authUsers: [OWNER, OWNER_IN_BOTH, GRANTED, REVOKED, MEMBER],
-    revocations: [{ user_id: REVOKED.id, restored_at: null }],
+    revocations: [
+      { id: REVOCATION_ID, user_id: REVOKED.id, restored_at: null },
+    ],
     profiles: [
       { id: OWNER.id, name: "経営者" },
       { id: OWNER_IN_BOTH.id, name: "両方に載る経営者" },
@@ -92,7 +96,7 @@ describe("操作者の確認", () => {
 
     expect(await listAdminPermissions()).toEqual(denied);
     expect(await revokeAdmin(GRANTED.id)).toEqual(denied);
-    expect(await restoreAdmin(REVOKED.id)).toEqual(denied);
+    expect(await restoreAdmin(REVOKED.id, REVOCATION_ID)).toEqual(denied);
     expect(createServiceClient).not.toHaveBeenCalled();
     expect(state.revocations).toEqual(before);
   });
@@ -123,16 +127,55 @@ describe("対象の確認", () => {
   ])("%sは取り消しも再付与もできない", async (_label, targetId, error) => {
     const before = structuredClone(state.revocations);
     expect(await revokeAdmin(targetId)).toEqual(rejected(error));
-    expect(await restoreAdmin(targetId)).toEqual(rejected(error));
+    expect(await restoreAdmin(targetId, REVOCATION_ID)).toEqual(
+      rejected(error),
+    );
     expect(state.revocations).toEqual(before);
   });
 
   it("OWNER_USER_IDS から外れた人は、取り消し中でも再付与できない", async () => {
     process.env.OWNER_USER_IDS = GRANTED.id;
-    expect(await restoreAdmin(REVOKED.id)).toEqual(
+    expect(await restoreAdmin(REVOKED.id, REVOCATION_ID)).toEqual(
       rejected("付与された管理者ではないため変更できません"),
     );
     expect(state.revocations[0].restored_at).toBeNull();
+  });
+});
+
+describe("再付与の対象", () => {
+  const STALE = rejected(
+    "取り消しの状態が変わっています。画面を更新して、もう一度確認してください",
+  );
+
+  it("画面で見た取り消しの行だけを閉じる", async () => {
+    expect(await restoreAdmin(REVOKED.id, REVOCATION_ID)).toEqual({
+      success: true,
+    });
+    expect(state.revocations).toMatchObject([
+      { id: REVOCATION_ID, restored_by: OWNER.id },
+    ]);
+    expect(state.revocations[0].restored_at).not.toBeNull();
+  });
+
+  it("画面で見たあとに再付与され、再び取り消されていたら、何も変えずに確認し直すよう伝える", async () => {
+    state.revocations[0].restored_at = "2026-01-01T00:00:00Z";
+    state.revocations.push({
+      id: LATER_REVOCATION_ID,
+      user_id: REVOKED.id,
+      restored_at: null,
+    });
+    const before = structuredClone(state.revocations);
+    expect(await restoreAdmin(REVOKED.id, REVOCATION_ID)).toEqual(STALE);
+    expect(state.revocations).toEqual(before);
+  });
+
+  it("別の人の取り消しの行や、行の id でない値では再付与できない", async () => {
+    const before = structuredClone(state.revocations);
+    expect(await restoreAdmin(GRANTED.id, REVOCATION_ID)).toEqual(STALE);
+    for (const id of ["not-a-uuid", undefined as unknown as string]) {
+      expect(await restoreAdmin(REVOKED.id, id)).toEqual(STALE);
+    }
+    expect(state.revocations).toEqual(before);
   });
 });
 
@@ -145,7 +188,7 @@ describe("取得や保存の失敗", () => {
     expect(await revokeAdmin(GRANTED.id)).toEqual(
       rejected("権限を取り消せませんでした"),
     );
-    expect(await restoreAdmin(REVOKED.id)).toEqual(
+    expect(await restoreAdmin(REVOKED.id, REVOCATION_ID)).toEqual(
       rejected("権限を再付与できませんでした"),
     );
   });
@@ -154,14 +197,18 @@ describe("取得や保存の失敗", () => {
     state.authError = { message: "timeout", status: 503 };
     const before = structuredClone(state.revocations);
     expect((await revokeAdmin(GRANTED.id)).success).toBe(false);
-    expect((await restoreAdmin(REVOKED.id)).success).toBe(false);
+    expect((await restoreAdmin(REVOKED.id, REVOCATION_ID)).success).toBe(false);
     expect(state.revocations).toEqual(before);
   });
 });
 
 it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、空の要素を無視する", async () => {
   // 既存の経営者は、取り消し行があっても有効のまま
-  state.revocations.push({ user_id: OWNER_IN_BOTH.id, restored_at: null });
+  state.revocations.push({
+    id: LATER_REVOCATION_ID,
+    user_id: OWNER_IN_BOTH.id,
+    restored_at: null,
+  });
 
   const result = await listAdminPermissions();
   if (!result.success) throw new Error(result.error);
@@ -173,6 +220,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: OWNER.email,
       kind: "existing_owner",
       status: "active",
+      revocationId: null,
     },
     {
       key: OWNER_IN_BOTH.id,
@@ -180,6 +228,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: OWNER_IN_BOTH.email,
       kind: "existing_owner",
       status: "active",
+      revocationId: null,
     },
     {
       key: GRANTED.id,
@@ -187,6 +236,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: GRANTED.email,
       kind: "granted_admin",
       status: "active",
+      revocationId: null,
     },
     {
       key: REVOKED.id,
@@ -194,6 +244,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: REVOKED.email,
       kind: "granted_admin",
       status: "revoked",
+      revocationId: REVOCATION_ID,
     },
     {
       key: "unregistered@example.com",
@@ -201,6 +252,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: "unregistered@example.com",
       kind: "existing_owner",
       status: "not_found",
+      revocationId: null,
     },
     {
       key: DELETED_ID,
@@ -208,6 +260,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: null,
       kind: "granted_admin",
       status: "not_found",
+      revocationId: null,
     },
     {
       key: "not-a-uuid",
@@ -215,6 +268,7 @@ it("一覧は判定と同じ区分で、両方に載る人を1行にまとめ、
       email: null,
       kind: "granted_admin",
       status: "not_found",
+      revocationId: null,
     },
   ]);
 });
@@ -236,7 +290,7 @@ describe("一覧の取りこぼし", () => {
     // 最後の1人だけは取り消していない
     state.revocations = admins
       .slice(0, -1)
-      .map(({ id }) => ({ user_id: id, restored_at: null }));
+      .map(({ id }) => ({ id: `row-${id}`, user_id: id, restored_at: null }));
   });
 
   it.each([1000, 100, 7])(
@@ -301,10 +355,30 @@ it("大文字で書かれた ID は、設定値の不一致として一覧に出
     email: GRANTED.email,
     kind: "granted_admin",
     status: "id_mismatch",
+    revocationId: null,
   });
 
   for (const id of [configured, GRANTED.id]) {
     expect((await revokeAdmin(id)).success).toBe(false);
-    expect((await restoreAdmin(id)).success).toBe(false);
+    expect((await restoreAdmin(id, REVOCATION_ID)).success).toBe(false);
   }
+});
+
+it("同じ人の別の設定値が有効でも、一致しない設定値はそれぞれ不一致として出す", async () => {
+  const uppercaseId = GRANTED.id.toUpperCase();
+  const ownerUppercaseId = OWNER_IN_BOTH.id.toUpperCase();
+  process.env.OWNER_USER_IDS = `${GRANTED.id},${uppercaseId},${ownerUppercaseId}`;
+  process.env.OWNER_EMAILS = OWNER_IN_BOTH.email;
+  state.currentUser = OWNER_IN_BOTH;
+
+  const result = await listAdminPermissions();
+  if (!result.success) throw new Error(result.error);
+  expect(
+    result.admins.map(({ key, kind, status }) => [key, kind, status]),
+  ).toEqual([
+    [OWNER_IN_BOTH.id, "existing_owner", "active"],
+    [GRANTED.id, "granted_admin", "active"],
+    [uppercaseId, "granted_admin", "id_mismatch"],
+    [ownerUppercaseId, "granted_admin", "id_mismatch"],
+  ]);
 });

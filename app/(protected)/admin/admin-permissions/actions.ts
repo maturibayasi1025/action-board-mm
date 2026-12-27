@@ -52,13 +52,18 @@ export async function revokeAdmin(
 
 export async function restoreAdmin(
   targetUserId: string,
+  revocationId: string,
 ): Promise<AdminPermissionResult> {
   const operatorId = await getExistingOwnerId();
   if (!operatorId) {
     return NOT_ALLOWED;
   }
   try {
-    const result = await restoreAdminPermission(operatorId, targetUserId);
+    const result = await restoreAdminPermission(
+      operatorId,
+      targetUserId,
+      revocationId,
+    );
     revalidatePath("/admin/admin-permissions");
     return result;
   } catch (error) {

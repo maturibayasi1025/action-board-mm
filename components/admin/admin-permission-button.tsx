@@ -20,7 +20,8 @@ import { toast } from "sonner";
 type Props = {
   userId: string;
   userName: string;
-  isRevoked: boolean;
+  /** 取り消し中なら、その取り消しの行の id */
+  revocationId: string | null;
 };
 
 const REVOKE = {
@@ -31,7 +32,6 @@ const REVOKE = {
   submit: "取り消す",
   done: "管理者権限を取り消しました",
   variant: "destructive",
-  run: revokeAdmin,
 } as const;
 
 const RESTORE = {
@@ -42,25 +42,38 @@ const RESTORE = {
   submit: "再付与する",
   done: "管理者権限を再付与しました",
   variant: "default",
-  run: restoreAdmin,
 } as const;
 
-export function AdminPermissionButton({ userId, userName, isRevoked }: Props) {
+export function AdminPermissionButton({
+  userId,
+  userName,
+  revocationId,
+}: Props) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [isPending, startTransition] = useTransition();
-  const operation = isRevoked ? RESTORE : REVOKE;
+  // 確認中に一覧が更新されても、確認画面を開いたときに見た取り消しだけを対象にする
+  const [confirmingId, setConfirmingId] = useState(revocationId);
+  const operation = confirmingId ? RESTORE : REVOKE;
+  const label = (revocationId ? RESTORE : REVOKE).label;
+
+  function openDialog() {
+    setConfirmingId(revocationId);
+    setOpen(true);
+  }
 
   function confirm() {
     startTransition(async () => {
-      const result = await operation.run(userId);
+      const result = confirmingId
+        ? await restoreAdmin(userId, confirmingId)
+        : await revokeAdmin(userId);
       if (result.success) {
         toast.success(operation.done);
-        setOpen(false);
-        router.refresh();
       } else {
         toast.error(result.error);
       }
+      setOpen(false);
+      router.refresh();
     });
   }
 
@@ -70,11 +83,11 @@ export function AdminPermissionButton({ userId, userName, isRevoked }: Props) {
         type="button"
         variant="outline"
         size="sm"
-        aria-label={`${userName}の管理者権限を${operation.label}`}
-        onClick={() => setOpen(true)}
+        aria-label={`${userName}の管理者権限を${label}`}
+        onClick={openDialog}
         disabled={isPending}
       >
-        {operation.label}
+        {label}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
