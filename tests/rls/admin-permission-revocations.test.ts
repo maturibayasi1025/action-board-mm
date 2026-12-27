@@ -8,7 +8,11 @@ import {
 } from "./utils";
 
 const TABLE = "admin_permission_revocations";
-const PERMISSION_DENIED = "42501";
+// RLS による拒否もコードは同じ 42501 なので、表の権限がないための拒否であることを文言で見分ける
+const TABLE_PERMISSION_DENIED = {
+  code: "42501",
+  message: `permission denied for table ${TABLE}`,
+};
 const NOT_NULL_VIOLATION = "23502";
 const UNIQUE_VIOLATION = "23505";
 const CHECK_VIOLATION = "23514";
@@ -31,7 +35,7 @@ describe("admin_permission_revocations の権限と制約", () => {
   ])("%s", (_role, getClient) => {
     it("読めない", async () => {
       const { data, error } = await getClient().from(TABLE).select("id");
-      expect(error?.code).toBe(PERMISSION_DENIED);
+      expect(error).toMatchObject(TABLE_PERMISSION_DENIED);
       expect(data).toBeNull();
     });
 
@@ -46,21 +50,22 @@ describe("admin_permission_revocations の権限と制約", () => {
       const inserted = await client
         .from(TABLE)
         .insert({ user_id: randomUUID(), revoked_by: randomUUID() });
-      expect(inserted.error?.code).toBe(PERMISSION_DENIED);
+      expect(inserted.error).toMatchObject(TABLE_PERMISSION_DENIED);
 
       const updated = await client
         .from(TABLE)
         .update({ restored_at: new Date().toISOString() })
         .eq("user_id", userId);
-      expect(updated.error?.code).toBe(PERMISSION_DENIED);
+      expect(updated.error).toMatchObject(TABLE_PERMISSION_DENIED);
 
       const deleted = await client.from(TABLE).delete().eq("user_id", userId);
-      expect(deleted.error?.code).toBe(PERMISSION_DENIED);
+      expect(deleted.error).toMatchObject(TABLE_PERMISSION_DENIED);
 
-      const { data } = await adminClient
+      const { data, error } = await adminClient
         .from(TABLE)
         .select("restored_at")
         .eq("user_id", userId);
+      expect(error).toBeNull();
       expect(data).toEqual([{ restored_at: null }]);
     });
   });
@@ -96,7 +101,7 @@ describe("admin_permission_revocations の権限と制約", () => {
         .from(TABLE)
         .delete()
         .eq("user_id", userId);
-      expect(deleted.error?.code).toBe(PERMISSION_DENIED);
+      expect(deleted.error).toMatchObject(TABLE_PERMISSION_DENIED);
 
       const { data, error } = await adminClient
         .from(TABLE)
@@ -162,15 +167,18 @@ describe("admin_permission_revocations の権限と制約", () => {
     expect(inserted.error).toBeNull();
 
     for (const { user } of [target, operator]) {
-      await adminClient
-        .from("public_user_profiles")
-        .delete()
-        .eq("id", user.userId);
-      await adminClient.from("private_users").delete().eq("id", user.userId);
+      for (const table of ["public_user_profiles", "private_users"] as const) {
+        const removed = await adminClient
+          .from(table)
+          .delete()
+          .eq("id", user.userId);
+        expect(removed.error).toBeNull();
+      }
       const { error } = await adminClient.auth.admin.deleteUser(user.userId);
       expect(error).toBeNull();
-      const { data } = await adminClient.auth.admin.getUserById(user.userId);
-      expect(data.user).toBeNull();
+      // 取得に失敗しても user は null になるので、存在しないことをエラーの種類で確かめる
+      const deleted = await adminClient.auth.admin.getUserById(user.userId);
+      expect(deleted.error?.code).toBe("user_not_found");
     }
 
     const { data, error } = await adminClient
