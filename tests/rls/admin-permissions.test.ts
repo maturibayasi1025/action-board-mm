@@ -86,6 +86,32 @@ const STALE = {
   error:
     "取り消しの状態が変わっています。画面を更新して、もう一度確認してください",
 };
+/** private_users の読み取りか更新を、最初の1回だけ失敗させる */
+function failPrivateUsersOnce(operation: "select" | "update") {
+  let failed = false;
+  const from = adminClient.from.bind(adminClient);
+  return jest.spyOn(adminClient, "from").mockImplementation(((
+    table: "private_users",
+  ) => {
+    const query = from(table);
+    if (table !== "private_users") return query;
+    const original = query[operation].bind(query) as (
+      ...args: unknown[]
+    ) => unknown;
+    return Object.assign(query, {
+      [operation]: (...args: unknown[]) => {
+        if (failed) return original(...args);
+        failed = true;
+        const result = Promise.resolve({
+          data: null,
+          error: { message: "connection error" },
+        });
+        return { eq: () => Object.assign(result, { single: () => result }) };
+      },
+    });
+  }) as never);
+}
+
 const NOT_SUSPENDED = { suspended: false, banned: false };
 const SUSPENDED = { suspended: true, banned: true };
 
@@ -293,10 +319,11 @@ describe("管理者権限の取り消しと再付与（ローカル DB）", () =
     ) => {
       const query = from(table);
       if (table !== "private_users" || interrupted) return query;
-      interrupted = true;
       return {
+        select: query.select.bind(query),
         update: (values: { suspended_at: string }) => ({
           eq: async (column: "id", id: string) => {
+            interrupted = true;
             expect(await restoreAdmin(targetId, revocationId)).toEqual({
               success: true,
             });
@@ -425,6 +452,110 @@ describe("管理者権限の取り消しと再付与（ローカル DB）", () =
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
+  });
+
+  it("アプリで停止していない人の再開は拒否し、アプリの外で掛けたログイン禁止を解除しない", async () => {
+    signInAs(owner);
+    for (const account of [member, ownerInBoth, granted]) {
+      const targetId = account.user.userId;
+      const { error } = await adminClient.auth.admin.updateUserById(targetId, {
+        ban_duration: "876600h",
+      });
+      expect(error).toBeNull();
+
+      expect(await adminUnsuspendUser(targetId)).toEqual({
+        success: false,
+        error: "停止中のユーザーではありません",
+      });
+      expect(await suspensionOf(account)).toEqual({
+        suspended: false,
+        banned: true,
+      });
+    }
+  });
+
+  it("停止中の既存の経営者は再開できる", async () => {
+    signInAs(owner);
+    const targetId = ownerInBoth.user.userId;
+    const { error } = await adminClient
+      .from("private_users")
+      .update({ suspended_at: new Date().toISOString() })
+      .eq("id", targetId);
+    expect(error).toBeNull();
+    await adminClient.auth.admin.updateUserById(targetId, {
+      ban_duration: "876600h",
+    });
+    expect(await suspensionOf(ownerInBoth)).toEqual(SUSPENDED);
+
+    expect(await adminUnsuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(ownerInBoth)).toEqual(NOT_SUSPENDED);
+  });
+
+  it("停止状態を確かめられないときは、停止も再開も Auth と DB に書き込まない", async () => {
+    signInAs(owner);
+    const targetId = member.user.userId;
+    const attempt = async (action: typeof adminSuspendUser) => {
+      const updateAuth = jest.spyOn(adminClient.auth.admin, "updateUserById");
+      const spy = failPrivateUsersOnce("select");
+      try {
+        expect((await action(targetId)).success).toBe(false);
+        expect(updateAuth).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+        updateAuth.mockRestore();
+      }
+    };
+
+    await attempt(adminSuspendUser);
+    expect(await suspensionOf(member)).toEqual(NOT_SUSPENDED);
+
+    expect(await adminSuspendUser(targetId)).toEqual({ success: true });
+    await attempt(adminUnsuspendUser);
+    expect(await suspensionOf(member)).toEqual(SUSPENDED);
+
+    // プロフィールの行がない ID も、状態を確かめられないので拒否する
+    for (const action of [adminSuspendUser, adminUnsuspendUser]) {
+      expect((await action(randomUUID())).success).toBe(false);
+    }
+  });
+
+  it("停止状態の更新に失敗したら再試行を案内し、同じ操作の再試行で停止状態とログイン禁止が揃う", async () => {
+    signInAs(owner);
+    const targetId = member.user.userId;
+
+    let spy = failPrivateUsersOnce("update");
+    try {
+      expect(await adminSuspendUser(targetId)).toEqual({
+        success: false,
+        error:
+          "ログインは禁止しましたが、停止状態の更新に失敗しました。もう一度停止してください",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await suspensionOf(member)).toEqual({
+      suspended: false,
+      banned: true,
+    });
+    expect(await adminSuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(member)).toEqual(SUSPENDED);
+
+    spy = failPrivateUsersOnce("update");
+    try {
+      expect(await adminUnsuspendUser(targetId)).toEqual({
+        success: false,
+        error:
+          "ログイン禁止は解除しましたが、停止状態の更新に失敗しました。もう一度再開してください",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await suspensionOf(member)).toEqual({
+      suspended: true,
+      banned: false,
+    });
+    expect(await adminUnsuspendUser(targetId)).toEqual({ success: true });
+    expect(await suspensionOf(member)).toEqual(NOT_SUSPENDED);
   });
 
   it("再開も、管理者でない人と、自分自身への操作は拒否される", async () => {

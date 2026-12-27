@@ -632,6 +632,23 @@ async function resolveSuspendTarget(
 }
 
 /**
+ * アプリでの停止状態を返す。
+ * @throws 読めなかったとき、対象の行がないとき
+ */
+async function fetchIsSuspended(userId: string): Promise<boolean> {
+  const supabase = await createServiceClient();
+  const { data, error } = await supabase
+    .from("private_users")
+    .select("suspended_at")
+    .eq("id", userId)
+    .single();
+  if (error) {
+    throw error;
+  }
+  return data.suspended_at !== null;
+}
+
+/**
  * 経営者がユーザーを停止する。XP・達成データは残し、公開面と集計から除外する。
  */
 export async function adminSuspendUser(
@@ -643,6 +660,8 @@ export async function adminSuspendUser(
       return { success: false, error: target.error };
     }
     const { targetUserId } = target;
+    // 停止状態を記録できない人のログインだけを禁止すると、再開で戻せなくなる
+    await fetchIsSuspended(targetUserId);
     const supabase = await createServiceClient();
     // 先に Auth を更新する。失敗しても一覧の状態は変わらないので、同じ操作をそのまま再試行できる
     const { error: banError } = await supabase.auth.admin.updateUserById(
@@ -662,7 +681,11 @@ export async function adminSuspendUser(
       .eq("id", targetUserId);
     if (updateError) {
       console.error("adminSuspendUser private_users:", updateError);
-      return { success: false, error: "停止状態の更新に失敗しました" };
+      return {
+        success: false,
+        error:
+          "ログインは禁止しましたが、停止状態の更新に失敗しました。もう一度停止してください",
+      };
     }
     const { error: referralError } = await supabase
       .from("user_referral")
@@ -678,13 +701,17 @@ export async function adminSuspendUser(
       return { success: false, error: "経営者権限が必要です" };
     }
     console.error(error);
-    return { success: false, error: "ユーザーの停止に失敗しました" };
+    return {
+      success: false,
+      error: "ユーザーの停止に失敗しました。もう一度停止してください",
+    };
   }
 }
 
 /**
  * 経営者が停止ユーザーを再開する。
  * 取り消し中に停止した人へ権限を再付与すると保護対象に戻るので、管理者の保護は掛けない。
+ * 代わりに、アプリの外で掛けたログイン禁止を解除しないよう、アプリで停止中の人だけに限る。
  */
 export async function adminUnsuspendUser(
   requestedUserId: string,
@@ -695,6 +722,9 @@ export async function adminUnsuspendUser(
       return { success: false, error: target.error };
     }
     const { targetUserId } = target;
+    if (!(await fetchIsSuspended(targetUserId))) {
+      return { success: false, error: "停止中のユーザーではありません" };
+    }
     const supabase = await createServiceClient();
     // 先に Auth を更新する。失敗しても一覧の状態は変わらないので、同じ操作をそのまま再試行できる
     const { error: banError } = await supabase.auth.admin.updateUserById(
@@ -714,7 +744,11 @@ export async function adminUnsuspendUser(
       .eq("id", targetUserId);
     if (updateError) {
       console.error("adminUnsuspendUser private_users:", updateError);
-      return { success: false, error: "再開状態の更新に失敗しました" };
+      return {
+        success: false,
+        error:
+          "ログイン禁止は解除しましたが、停止状態の更新に失敗しました。もう一度再開してください",
+      };
     }
     const { error: referralError } = await supabase
       .from("user_referral")
@@ -730,6 +764,9 @@ export async function adminUnsuspendUser(
       return { success: false, error: "経営者権限が必要です" };
     }
     console.error(error);
-    return { success: false, error: "ユーザーの再開に失敗しました" };
+    return {
+      success: false,
+      error: "ユーザーの再開に失敗しました。もう一度再開してください",
+    };
   }
 }
