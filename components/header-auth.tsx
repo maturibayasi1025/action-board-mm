@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { signOutAction } from "@/lib/actions";
 import { getCurrentUserSafe } from "@/lib/supabase/server";
-import { isOwner } from "@/lib/utils/isOwner";
+import { getAdminKind, isOwner } from "@/lib/utils/isOwner";
 import Link from "next/link";
 import MyAvatar from "./my-avatar";
 import {
@@ -17,6 +17,8 @@ export default async function AuthButton() {
   const user = await getCurrentUserSafe();
 
   const owner = user ? await isOwner() : false;
+  const canManageAdmins =
+    owner && user ? getAdminKind(user) === "existing_owner" : false;
 
   return user /* && profile */ ? (
     <>
@@ -97,6 +99,11 @@ export default async function AuthButton() {
                     ユーザー一覧（会社・事業部）
                   </Link>
                 </DropdownMenuItem>
+                {canManageAdmins && (
+                  <DropdownMenuItem asChild>
+                    <Link href="/admin/admin-permissions">管理者権限</Link>
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuGroup>
             </>
           )}
