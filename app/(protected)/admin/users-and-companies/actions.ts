@@ -13,6 +13,18 @@ import {
 import { isUserIdOwner, requireOwner } from "@/lib/utils/isOwner";
 import { inviteUserFormSchema } from "@/lib/validation/auth";
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+const INVALID_USER_ID = "対象のユーザーが正しくありません";
+
+/**
+ * 対象の ID を小文字の UUID にそろえる。UUID でなければ null。
+ * DB は大文字や括弧付きの ID も同じ人とみなすが、Auth は受け付けない。そろえずに使うと片方だけが更新される。
+ */
+function normalizeUserId(userId: string): string | null {
+  const parsed = z.string().uuid().safeParse(userId);
+  return parsed.success ? parsed.data.toLowerCase() : null;
+}
 
 export type UserWithCompanyRow = {
   id: string;
@@ -99,7 +111,7 @@ export async function listUsersWithCompanies(): Promise<
  * auth.users 参照で RESTRICT / NO ACTION になる行は事前に解消する。
  */
 export async function adminDeleteUser(
-  targetUserId: string,
+  requestedUserId: string,
 ): Promise<{ success: true } | { success: false; error: string }> {
   try {
     await requireOwner();
@@ -109,6 +121,10 @@ export async function adminDeleteUser(
     } = await supabaseAnon.auth.getUser();
     if (!operator?.id) {
       return { success: false, error: "ログインが必要です" };
+    }
+    const targetUserId = normalizeUserId(requestedUserId);
+    if (!targetUserId) {
+      return { success: false, error: INVALID_USER_ID };
     }
     if (targetUserId === operator.id) {
       return { success: false, error: "自分自身は削除できません" };
@@ -581,15 +597,9 @@ export async function cancelInvitation(
   }
 }
 
-/** 大文字や括弧付きなど、Postgres が同じ uuid とみなす書き方の違いを無視して比べる */
-function isSameUserId(a: string, b: string): boolean {
-  const normalize = (id: string) => id.replace(/[{}-]/g, "").toLowerCase();
-  return normalize(a) === normalize(b);
-}
-
-async function assertOperator(
-  targetUserId: string,
-): Promise<{ operatorId: string } | { error: string }> {
+async function resolveTarget(
+  requestedUserId: string,
+): Promise<{ targetUserId: string } | { error: string }> {
   await requireOwner();
   const supabaseAnon = await createClient();
   const {
@@ -598,37 +608,54 @@ async function assertOperator(
   if (!operator?.id) {
     return { error: "ログインが必要です" };
   }
-  if (isSameUserId(targetUserId, operator.id)) {
+  const targetUserId = normalizeUserId(requestedUserId);
+  if (!targetUserId) {
+    return { error: INVALID_USER_ID };
+  }
+  if (targetUserId === operator.id) {
     return { error: "自分自身は停止できません" };
   }
-  return { operatorId: operator.id };
+  return { targetUserId };
 }
 
-async function assertSuspendTarget(
-  targetUserId: string,
-): Promise<{ operatorId: string } | { error: string }> {
-  const gate = await assertOperator(targetUserId);
-  if ("error" in gate) {
-    return gate;
+async function resolveSuspendTarget(
+  requestedUserId: string,
+): Promise<{ targetUserId: string } | { error: string }> {
+  const target = await resolveTarget(requestedUserId);
+  if ("error" in target) {
+    return target;
   }
-  if (await isUserIdOwner(targetUserId)) {
+  if (await isUserIdOwner(target.targetUserId)) {
     return { error: "経営者アカウントは停止できません" };
   }
-  return gate;
+  return target;
 }
 
 /**
  * 経営者がユーザーを停止する。XP・達成データは残し、公開面と集計から除外する。
  */
 export async function adminSuspendUser(
-  targetUserId: string,
+  requestedUserId: string,
 ): Promise<{ success: true } | { success: false; error: string }> {
   try {
-    const gate = await assertSuspendTarget(targetUserId);
-    if ("error" in gate) {
-      return { success: false, error: gate.error };
+    const target = await resolveSuspendTarget(requestedUserId);
+    if ("error" in target) {
+      return { success: false, error: target.error };
     }
+    const { targetUserId } = target;
     const supabase = await createServiceClient();
+    // 先に Auth を更新する。失敗しても一覧の状態は変わらないので、同じ操作をそのまま再試行できる
+    const { error: banError } = await supabase.auth.admin.updateUserById(
+      targetUserId,
+      { ban_duration: "876600h" },
+    );
+    if (banError) {
+      console.error("adminSuspendUser auth ban:", banError);
+      return {
+        success: false,
+        error: "ログインの禁止に失敗しました。もう一度停止してください",
+      };
+    }
     const { error: updateError } = await supabase
       .from("private_users")
       .update({ suspended_at: new Date().toISOString() })
@@ -643,13 +670,6 @@ export async function adminSuspendUser(
       .eq("user_id", targetUserId);
     if (referralError) {
       console.error("adminSuspendUser user_referral:", referralError);
-    }
-    const { error: banError } = await supabase.auth.admin.updateUserById(
-      targetUserId,
-      { ban_duration: "876600h" },
-    );
-    if (banError) {
-      console.error("adminSuspendUser auth ban:", banError);
     }
     revalidatePath("/admin/users-and-companies");
     return { success: true };
@@ -667,14 +687,27 @@ export async function adminSuspendUser(
  * 取り消し中に停止した人へ権限を再付与すると保護対象に戻るので、管理者の保護は掛けない。
  */
 export async function adminUnsuspendUser(
-  targetUserId: string,
+  requestedUserId: string,
 ): Promise<{ success: true } | { success: false; error: string }> {
   try {
-    const gate = await assertOperator(targetUserId);
-    if ("error" in gate) {
-      return { success: false, error: gate.error };
+    const target = await resolveTarget(requestedUserId);
+    if ("error" in target) {
+      return { success: false, error: target.error };
     }
+    const { targetUserId } = target;
     const supabase = await createServiceClient();
+    // 先に Auth を更新する。失敗しても一覧の状態は変わらないので、同じ操作をそのまま再試行できる
+    const { error: banError } = await supabase.auth.admin.updateUserById(
+      targetUserId,
+      { ban_duration: "none" },
+    );
+    if (banError) {
+      console.error("adminUnsuspendUser auth unban:", banError);
+      return {
+        success: false,
+        error: "ログイン禁止の解除に失敗しました。もう一度再開してください",
+      };
+    }
     const { error: updateError } = await supabase
       .from("private_users")
       .update({ suspended_at: null })
@@ -689,13 +722,6 @@ export async function adminUnsuspendUser(
       .eq("user_id", targetUserId);
     if (referralError) {
       console.error("adminUnsuspendUser user_referral:", referralError);
-    }
-    const { error: banError } = await supabase.auth.admin.updateUserById(
-      targetUserId,
-      { ban_duration: "none" },
-    );
-    if (banError) {
-      console.error("adminUnsuspendUser auth unban:", banError);
     }
     revalidatePath("/admin/users-and-companies");
     return { success: true };
