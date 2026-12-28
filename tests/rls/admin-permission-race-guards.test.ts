@@ -34,7 +34,10 @@ const FOREIGN_KEY_VIOLATION = "23503";
 
 const RESTORE = "public.restore_admin_permission(uuid,uuid,uuid)";
 const DELETE = "public.delete_revoked_admin_user(uuid,uuid,boolean)";
-const TRIGGER_FUNCTION = "public.guard_revoked_user_deletion()";
+const DELETION_GUARD = "public.guard_revoked_user_deletion()";
+const REVOCATION_GUARD = "public.guard_admin_permission_revocation()";
+const TARGET_MISSING =
+  "guard_admin_permission_revocation: target user does not exist";
 
 type Account = Awaited<ReturnType<typeof createTestUser>>;
 
@@ -313,7 +316,8 @@ describe("権限と属性", () => {
   it.each([
     [RESTORE, true],
     [DELETE, true],
-    [TRIGGER_FUNCTION, false],
+    [DELETION_GUARD, false],
+    [REVOCATION_GUARD, false],
   ])(
     "%s の属性と実行権限の付与先が、意図したとおりである",
     async (signature, allowsServiceRole) => {
@@ -789,6 +793,53 @@ describe("関数を通さない削除を拒否するトリガー", () => {
   });
 });
 
+describe("取り消しの追加を検査するトリガー", () => {
+  const insert = (userId: string) =>
+    adminClient
+      .from(TABLE)
+      .insert({ user_id: userId, revoked_by: idOf(operator) });
+
+  it("service_role は、実在する人を取り消せる", async () => {
+    const target = idOf(await newUser());
+    expect((await insert(target)).error).toBeNull();
+    expect(await historyOf(target)).toMatchObject([
+      { user_id: target, revoked_by: idOf(operator), restored_at: null },
+    ]);
+  });
+
+  it("存在しない人の取り消しは拒否する", async () => {
+    const missing = randomUUID();
+    expect((await insert(missing)).error?.message).toBe(TARGET_MISSING);
+    expect(await historyOf(missing)).toEqual([]);
+  });
+
+  it("削除済みの人の履歴は残り、新しい取り消しは拒否する", async () => {
+    const target = idOf(await newUser());
+    await revokeAndRestore(target);
+    const before = await historyOf(target);
+    expect(unwrap(await deleteUser(target, false))).toBe("deleted");
+    expect((await insert(target)).error?.message).toBe(TARGET_MISSING);
+    expect(await historyOf(target)).toEqual(before);
+    expect(before).toHaveLength(1);
+  });
+
+  it.each(STRICTER_ISOLATION_LEVELS)(
+    "%s では、実在する人の取り消しも拒否する",
+    async (level) => {
+      const target = idOf(await newUser());
+      await inTransaction(async (client) => {
+        await expect(
+          client.query(
+            "INSERT INTO public.admin_permission_revocations (user_id, revoked_by) VALUES ($1, $2)",
+            [target, idOf(operator)],
+          ),
+        ).rejects.toThrow(ISOLATION_REFUSED);
+      }, `BEGIN ISOLATION LEVEL ${level}`);
+      expect(await historyOf(target)).toEqual([]);
+    },
+  );
+});
+
 describe("競合", () => {
   type Query = [sql: string, args: unknown[]];
 
@@ -986,6 +1037,121 @@ describe("競合", () => {
       ),
     ).toBe("not_revoked");
     expect(await accountOf(target)).toEqual(PRESENT);
+  });
+
+  describe("取り消しの追加と削除", () => {
+    // 外側の対象者と違い、まだ取り消しの履歴がない
+    let fresh: string;
+    beforeEach(async () => {
+      fresh = idOf(await newUser());
+    });
+
+    const revokeQuery = (userId: string): Query => [
+      "INSERT INTO public.admin_permission_revocations (user_id, revoked_by) VALUES ($1, $2) RETURNING 'revoked' AS result",
+      [userId, idOf(operator)],
+    ];
+    const directDeleteQuery = (userId: string): Query => [
+      "DELETE FROM auth.users WHERE id = $1 RETURNING 'deleted' AS result",
+      [userId],
+    ];
+    const deleteOrdinaryQuery = (userId: string): Query => [
+      "SELECT public.delete_revoked_admin_user($1, $2, false) AS result",
+      [userId, idOf(operator)],
+    ];
+
+    it("取り消しが先なら、直接の SQL の削除は待ったあと拒否され、アカウントは残る", async () => {
+      await expect(
+        runWhileBlocked(revokeQuery(fresh), "revoked", "COMMIT", () =>
+          startQuery(directDeleteQuery(fresh)),
+        ),
+      ).rejects.toThrow(DELETION_REFUSED);
+      expect(await accountOf(fresh)).toEqual(PRESENT);
+      expect(await historyOf(fresh)).toHaveLength(1);
+    });
+
+    it("取り消しが先なら、Auth の管理 API からの削除は待ったあと拒否され、アカウントは残る", async () => {
+      const { error } = await runWhileBlocked(
+        revokeQuery(fresh),
+        "revoked",
+        "COMMIT",
+        () => startAuthDeletion(fresh),
+      );
+      expect(error).toMatchObject({ status: 500, code: "unexpected_failure" });
+      expect(await accountOf(fresh)).toEqual(PRESENT);
+      expect(await historyOf(fresh)).toHaveLength(1);
+    });
+
+    it("取り消しが先なら、削除関数は待ったあと取り消し中の人として削除し、履歴は残る", async () => {
+      expect(
+        await runWhileBlocked(revokeQuery(fresh), "revoked", "COMMIT", () =>
+          startQuery(deleteQuery(fresh)),
+        ),
+      ).toBe("deleted");
+      expect(await accountOf(fresh)).toEqual(ABSENT);
+      expect(await historyOf(fresh)).toHaveLength(1);
+    });
+
+    it("取り消しが先で巻き戻したら、直接の SQL の削除は待ったあと成功する", async () => {
+      expect(
+        await runWhileBlocked(revokeQuery(fresh), "revoked", "ROLLBACK", () =>
+          startQuery(directDeleteQuery(fresh)),
+        ),
+      ).toBe("deleted");
+      expect((await accountOf(fresh)).auth).toBe(false);
+      expect(await historyOf(fresh)).toEqual([]);
+      await cleanupTestUser(fresh);
+    });
+
+    it.each([
+      ["直接の SQL の削除", directDeleteQuery],
+      ["削除関数", deleteOrdinaryQuery],
+    ])(
+      "%sが先なら、取り消しの追加は待ったあと拒否され、履歴は残らない",
+      async (_label, queryFor) => {
+        await expect(
+          runWhileBlocked(queryFor(fresh), "deleted", "COMMIT", () =>
+            startQuery(revokeQuery(fresh)),
+          ),
+        ).rejects.toThrow(TARGET_MISSING);
+        expect((await accountOf(fresh)).auth).toBe(false);
+        expect(await historyOf(fresh)).toEqual([]);
+        await cleanupTestUser(fresh);
+      },
+    );
+
+    it("削除が先で巻き戻したら、取り消しの追加は待ったあと成功する", async () => {
+      expect(
+        await runWhileBlocked(
+          directDeleteQuery(fresh),
+          "deleted",
+          "ROLLBACK",
+          () => startQuery(revokeQuery(fresh)),
+        ),
+      ).toBe("revoked");
+      expect(await accountOf(fresh)).toEqual(PRESENT);
+      expect(await historyOf(fresh)).toHaveLength(1);
+    });
+
+    it("取り消しどうしでは、後の追加は待ったあと重複として拒否される", async () => {
+      await expect(
+        runWhileBlocked(revokeQuery(fresh), "revoked", "COMMIT", () =>
+          startQuery(revokeQuery(fresh)),
+        ),
+      ).rejects.toMatchObject({ code: "23505" });
+      expect(await historyOf(fresh)).toHaveLength(1);
+    });
+
+    it("再付与が先なら、新しい取り消しの追加は待ったあと成功する", async () => {
+      expect(
+        await runWhileBlocked(
+          restoreQuery(target, revocationId),
+          "restored",
+          "COMMIT",
+          () => startQuery(revokeQuery(target)),
+        ),
+      ).toBe("revoked");
+      expect(await historyOf(target)).toHaveLength(2);
+    });
   });
 });
 

@@ -81,7 +81,8 @@ describe("admin_permission_revocations の権限と制約", () => {
     });
 
     it("追加・更新・削除できない", async () => {
-      const userId = randomUUID();
+      const target = await createTestUser();
+      const { userId } = target.user;
       const seeded = await adminClient
         .from(TABLE)
         .insert({ user_id: userId, revoked_by: randomUUID() });
@@ -108,6 +109,8 @@ describe("admin_permission_revocations の権限と制約", () => {
         .eq("user_id", userId);
       expect(error).toBeNull();
       expect(data).toEqual([{ restored_at: null }]);
+
+      await deleteTestUserWithHistory(userId, member.user.userId);
     });
   });
 
@@ -121,7 +124,8 @@ describe("admin_permission_revocations の権限と制約", () => {
     });
 
     it("追加・参照できるが、直接の更新と削除はできない", async () => {
-      const userId = randomUUID();
+      const target = await createTestUser();
+      const { userId } = target.user;
 
       const inserted = await adminClient
         .from(TABLE)
@@ -157,6 +161,8 @@ describe("admin_permission_revocations の権限と制約", () => {
         .eq("user_id", userId);
       expect(error).toBeNull();
       expect(data).toEqual([inserted.data]);
+
+      await deleteTestUserWithHistory(userId, member.user.userId);
     });
 
     it("取り消し中の同じ user_id は重複できず、再付与後はもう一度取り消せる", async () => {
@@ -210,7 +216,7 @@ describe("admin_permission_revocations の権限と制約", () => {
 
     it("大文字を含むメールは拒否される", async () => {
       const { error } = await adminClient.from(TABLE).insert({
-        user_id: randomUUID(),
+        user_id: member.user.userId,
         email: "Granted-Admin@example.com",
         revoked_by: randomUUID(),
       });

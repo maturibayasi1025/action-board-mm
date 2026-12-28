@@ -1,5 +1,6 @@
--- 取り消し中の管理者の削除と再付与を排他にする。
--- どちらも auth.users の同じ行をロックする関数で行い、関数を通さない削除はトリガーで拒否する。
+-- 管理者権限の取り消し・再付与と、アカウントの削除を排他にする。
+-- どれも auth.users の同じ行を先にロックする。再付与と、履歴がある人の削除は関数で行い、
+-- 関数を通さない削除と、いない人の取り消しの追加はトリガーで拒否する。
 -- このファイルは全体を 1 つのトランザクションで流す（1 文ずつ流さない）。
 
 -- 0. 事前検査。満たさなければ何も作らずに止める。
@@ -28,7 +29,8 @@ BEGIN
       ('public.enps_late_submission_grants', 'created_by_user_id'),
       ('public.award_late_submission_grants', 'created_by_user_id'),
       ('public.public_user_profiles', 'id'),
-      ('public.private_users', 'id')
+      ('public.private_users', 'id'),
+      ('public.admin_permission_revocations', 'user_id')
   LOOP
     IF NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_attribute a
@@ -45,7 +47,7 @@ BEGIN
   FOR v_table, v_privileges IN
     VALUES
       ('auth.users', ARRAY['SELECT', 'UPDATE', 'DELETE', 'TRIGGER']),
-      ('public.admin_permission_revocations', ARRAY['SELECT', 'UPDATE']),
+      ('public.admin_permission_revocations', ARRAY['SELECT', 'UPDATE', 'TRIGGER']),
       ('public.user_missions', ARRAY['SELECT', 'UPDATE']),
       ('public.external_user_pending_xp', ARRAY['SELECT', 'UPDATE']),
       ('public.enps_late_submission_grants', ARRAY['SELECT', 'UPDATE']),
@@ -74,7 +76,12 @@ BEGIN
   SELECT pg_catalog.string_agg(p.oid::regprocedure::text, ', ') INTO v_existing
     FROM pg_catalog.pg_proc p
     WHERE p.pronamespace = 'public'::regnamespace
-      AND p.proname IN ('restore_admin_permission', 'delete_revoked_admin_user', 'guard_revoked_user_deletion');
+      AND p.proname IN (
+        'restore_admin_permission',
+        'delete_revoked_admin_user',
+        'guard_revoked_user_deletion',
+        'guard_admin_permission_revocation'
+      );
   IF v_existing IS NOT NULL THEN
     RAISE EXCEPTION 'admin_permission_race_guards: function already exists: %', v_existing;
   END IF;
@@ -83,6 +90,13 @@ BEGIN
     WHERE t.tgrelid = 'auth.users'::regclass AND t.tgname = 'guard_revoked_user_deletion_before_delete'
   ) THEN
     RAISE EXCEPTION 'admin_permission_race_guards: trigger already exists on auth.users';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = 'public.admin_permission_revocations'::regclass
+      AND t.tgname = 'guard_admin_permission_revocation_before_insert'
+  ) THEN
+    RAISE EXCEPTION 'admin_permission_race_guards: trigger already exists on public.admin_permission_revocations';
   END IF;
 END;
 $$;
@@ -110,6 +124,18 @@ CREATE FUNCTION public.delete_revoked_admin_user(
   p_require_revoked BOOLEAN
 )
 RETURNS TEXT
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  RAISE EXCEPTION 'admin_permission_race_guards: stub';
+END;
+$$;
+
+CREATE FUNCTION public.guard_admin_permission_revocation()
+RETURNS TRIGGER
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
@@ -154,6 +180,7 @@ GRANT EXECUTE ON FUNCTION public.restore_admin_permission(uuid, uuid, uuid) TO s
 REVOKE ALL ON FUNCTION public.delete_revoked_admin_user(uuid, uuid, boolean) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.delete_revoked_admin_user(uuid, uuid, boolean) TO service_role;
 REVOKE ALL ON FUNCTION public.guard_revoked_user_deletion() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.guard_admin_permission_revocation() FROM PUBLIC, anon, authenticated, service_role;
 
 -- 4. 再付与を関数だけに限る。
 REVOKE UPDATE ON TABLE public.admin_permission_revocations FROM service_role;
@@ -171,7 +198,8 @@ BEGIN
     VALUES
       ('public.restore_admin_permission(uuid, uuid, uuid)'::regprocedure, TRUE),
       ('public.delete_revoked_admin_user(uuid, uuid, boolean)'::regprocedure, TRUE),
-      ('public.guard_revoked_user_deletion()'::regprocedure, FALSE)
+      ('public.guard_revoked_user_deletion()'::regprocedure, FALSE),
+      ('public.guard_admin_permission_revocation()'::regprocedure, FALSE)
   LOOP
     -- 直接の付与先だけを見る。grantee が 0 の行は PUBLIC
     WITH granted AS (
@@ -313,7 +341,39 @@ $$;
 
 COMMENT ON FUNCTION public.delete_revoked_admin_user(uuid, uuid, boolean) IS 'ユーザーを、関連データの更新からアカウントの削除まで 1 つのトランザクションで削除する。p_require_revoked は、環境変数による区分が付与された管理者なら必ず true にする。DB の読み取り結果で決めない。一般ユーザーの削除にも使う。呼べるのは service_role だけ。既存の経営者の保護と操作者の確認は呼び出し側で行う。戻り値は deleted / self / target_missing / not_revoked。';
 
+CREATE OR REPLACE FUNCTION public.guard_admin_permission_revocation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  -- 列の NOT NULL 制約に任せる
+  IF NEW.user_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'guard_admin_permission_revocation: transaction isolation level must be read committed';
+  END IF;
+  -- 削除・再付与と同じ行を、取り消しの行を書く前にロックして排他にする。
+  -- 削除が先なら、確定を待ったあと行が見つからない。取り消しが先なら、削除がこの確定を待って履歴を見る。
+  PERFORM 1 FROM auth.users u WHERE u.id = NEW.user_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'guard_admin_permission_revocation: target user does not exist';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+COMMENT ON FUNCTION public.guard_admin_permission_revocation() IS '取り消しの行を追加する前に対象の Auth ユーザーの行をロックし、削除と排他にする。対象がいないときと、read committed 以外の分離レベルでは拒否する。admin_permission_revocations の BEFORE INSERT トリガー用。';
+
 -- 7. 最後の DDL。
+CREATE TRIGGER guard_admin_permission_revocation_before_insert
+  BEFORE INSERT ON public.admin_permission_revocations
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_admin_permission_revocation();
+
 CREATE TRIGGER guard_revoked_user_deletion_before_delete
   BEFORE DELETE ON auth.users
   FOR EACH ROW
@@ -338,7 +398,8 @@ BEGIN
     VALUES
       ('public.restore_admin_permission(uuid, uuid, uuid)'::regprocedure, TRUE),
       ('public.delete_revoked_admin_user(uuid, uuid, boolean)'::regprocedure, TRUE),
-      ('public.guard_revoked_user_deletion()'::regprocedure, FALSE)
+      ('public.guard_revoked_user_deletion()'::regprocedure, FALSE),
+      ('public.guard_admin_permission_revocation()'::regprocedure, FALSE)
   LOOP
     -- 直接の付与先だけを見る。grantee が 0 の行は PUBLIC
     WITH granted AS (
@@ -371,7 +432,8 @@ BEGIN
   FOREACH v_function IN ARRAY ARRAY[
     'public.restore_admin_permission(uuid, uuid, uuid)'::regprocedure,
     'public.delete_revoked_admin_user(uuid, uuid, boolean)'::regprocedure,
-    'public.guard_revoked_user_deletion()'::regprocedure
+    'public.guard_revoked_user_deletion()'::regprocedure,
+    'public.guard_admin_permission_revocation()'::regprocedure
   ] LOOP
     IF NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_proc p
@@ -401,14 +463,15 @@ BEGIN
     WHERE p.oid IN (
       'public.restore_admin_permission(uuid, uuid, uuid)'::regprocedure,
       'public.delete_revoked_admin_user(uuid, uuid, boolean)'::regprocedure,
-      'public.guard_revoked_user_deletion()'::regprocedure
+      'public.guard_revoked_user_deletion()'::regprocedure,
+      'public.guard_admin_permission_revocation()'::regprocedure
     )
   LOOP
     SELECT r.rolsuper OR r.rolbypassrls INTO STRICT v_bypass FROM pg_catalog.pg_roles r WHERE r.rolname = v_role;
     FOR v_table, v_privileges IN
       VALUES
         ('auth.users', ARRAY['SELECT', 'UPDATE', 'DELETE', 'TRIGGER']),
-        ('public.admin_permission_revocations', ARRAY['SELECT', 'UPDATE']),
+        ('public.admin_permission_revocations', ARRAY['SELECT', 'UPDATE', 'TRIGGER']),
         ('public.user_missions', ARRAY['SELECT', 'UPDATE']),
         ('public.external_user_pending_xp', ARRAY['SELECT', 'UPDATE']),
         ('public.enps_late_submission_grants', ARRAY['SELECT', 'UPDATE']),
@@ -445,6 +508,18 @@ BEGIN
       AND t.tgenabled IN ('O', 'A')
   ) THEN
     RAISE EXCEPTION 'admin_permission_race_guards: the BEFORE DELETE trigger on auth.users is missing or disabled';
+  END IF;
+  -- tgtype 7 = 行ごと (1) + BEFORE (2) + INSERT (4)
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = 'public.admin_permission_revocations'::regclass
+      AND t.tgname = 'guard_admin_permission_revocation_before_insert'
+      AND t.tgfoid = 'public.guard_admin_permission_revocation()'::regprocedure
+      AND t.tgtype = 7
+      AND t.tgqual IS NULL
+      AND t.tgenabled IN ('O', 'A')
+  ) THEN
+    RAISE EXCEPTION 'admin_permission_race_guards: the BEFORE INSERT trigger on public.admin_permission_revocations is missing or disabled';
   END IF;
 END;
 $$;
