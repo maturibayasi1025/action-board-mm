@@ -5,6 +5,7 @@ import {
   adminClient,
   cleanupTestUser,
   createTestUser,
+  deleteTestUserWithHistory,
   getAnonClient,
 } from "./utils";
 
@@ -117,17 +118,16 @@ describe("admin_permission_revocations の権限と制約", () => {
   });
 
   describe("service_role", () => {
-    it("持つ権限は SELECT・INSERT・UPDATE だけ", async () => {
-      const granted = ["SELECT", "INSERT", "UPDATE"];
+    it("持つ権限は SELECT・INSERT だけ", async () => {
+      const granted = ["SELECT", "INSERT"];
       expect(await fetchPrivileges("service_role")).toEqual({
         table: granted,
         column: granted,
       });
     });
 
-    it("追加・参照・更新できるが、削除できない", async () => {
+    it("追加・参照できるが、直接の更新と削除はできない", async () => {
       const userId = randomUUID();
-      const restoredBy = randomUUID();
 
       const inserted = await adminClient
         .from(TABLE)
@@ -145,11 +145,11 @@ describe("admin_permission_revocations の権限と制約", () => {
       const updated = await adminClient
         .from(TABLE)
         .update({
-          restored_by: restoredBy,
+          restored_by: randomUUID(),
           restored_at: new Date().toISOString(),
         })
         .eq("user_id", userId);
-      expect(updated.error).toBeNull();
+      expect(updated.error).toMatchObject(TABLE_PERMISSION_DENIED);
 
       const deleted = await adminClient
         .from(TABLE)
@@ -159,17 +159,22 @@ describe("admin_permission_revocations の権限と制約", () => {
 
       const { data, error } = await adminClient
         .from(TABLE)
-        .select("restored_by")
+        .select()
         .eq("user_id", userId);
       expect(error).toBeNull();
-      expect(data).toEqual([{ restored_by: restoredBy }]);
+      expect(data).toEqual([inserted.data]);
     });
 
     it("取り消し中の同じ user_id は重複できず、再付与後はもう一度取り消せる", async () => {
-      const row = { user_id: randomUUID(), revoked_by: randomUUID() };
+      const target = await createTestUser();
+      const row = { user_id: target.user.userId, revoked_by: randomUUID() };
 
-      const first = await adminClient.from(TABLE).insert(row);
-      expect(first.error).toBeNull();
+      const first = await adminClient
+        .from(TABLE)
+        .insert(row)
+        .select("id")
+        .single();
+      if (first.error) throw first.error;
 
       // 操作者が同じでも違っても、同じ人の取り消し中の行は増やせない
       const sameUserByAnother = { ...row, revoked_by: randomUUID() };
@@ -178,14 +183,12 @@ describe("admin_permission_revocations の権限と制約", () => {
         expect(error?.code).toBe(UNIQUE_VIOLATION);
       }
 
-      const restored = await adminClient
-        .from(TABLE)
-        .update({
-          restored_by: row.revoked_by,
-          restored_at: new Date().toISOString(),
-        })
-        .eq("user_id", row.user_id);
-      expect(restored.error).toBeNull();
+      const restored = await adminClient.rpc("restore_admin_permission", {
+        p_user_id: row.user_id,
+        p_revocation_id: first.data.id,
+        p_restored_by: row.revoked_by,
+      });
+      expect(restored).toMatchObject({ data: "restored", error: null });
 
       const again = await adminClient.from(TABLE).insert(row);
       expect(again.error).toBeNull();
@@ -194,6 +197,8 @@ describe("admin_permission_revocations の権限と制約", () => {
         .from(TABLE)
         .insert(sameUserByAnother);
       expect(duplicateAgain.error?.code).toBe(UNIQUE_VIOLATION);
+
+      await deleteTestUserWithHistory(row.user_id, member.user.userId);
     });
 
     it("user_id が NULL の行は拒否される", async () => {
@@ -232,16 +237,21 @@ describe("admin_permission_revocations の権限と制約", () => {
     const inserted = await adminClient.from(TABLE).insert(row);
     expect(inserted.error).toBeNull();
 
+    // 対象者は履歴を持つので、削除関数で消す。操作者がまだいるうちに消す
+    await deleteTestUserWithHistory(target.user.userId, operator.user.userId);
+    for (const table of ["public_user_profiles", "private_users"] as const) {
+      const removed = await adminClient
+        .from(table)
+        .delete()
+        .eq("id", operator.user.userId);
+      expect(removed.error).toBeNull();
+    }
+    const removedOperator = await adminClient.auth.admin.deleteUser(
+      operator.user.userId,
+    );
+    expect(removedOperator.error).toBeNull();
+
     for (const { user } of [target, operator]) {
-      for (const table of ["public_user_profiles", "private_users"] as const) {
-        const removed = await adminClient
-          .from(table)
-          .delete()
-          .eq("id", user.userId);
-        expect(removed.error).toBeNull();
-      }
-      const { error } = await adminClient.auth.admin.deleteUser(user.userId);
-      expect(error).toBeNull();
       // 取得に失敗しても user は null になるので、存在しないことをエラーの種類で確かめる
       const deleted = await adminClient.auth.admin.getUserById(user.userId);
       expect(deleted.error?.code).toBe("user_not_found");

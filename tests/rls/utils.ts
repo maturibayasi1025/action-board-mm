@@ -1,5 +1,6 @@
 import type { Database } from "@/lib/types/supabase";
 import { createClient } from "@supabase/supabase-js";
+import { Client } from "pg";
 
 // 環境変数の設定が必要
 if (
@@ -153,6 +154,41 @@ export async function cleanupTestUser(authId: string): Promise<void> {
 
   // Auth ユーザーを削除
   await adminClient.auth.admin.deleteUser(authId);
+}
+
+/**
+ * 管理者権限の取り消し履歴があるテストユーザーを、関連データごと削除する。
+ * 履歴がある人は Auth の管理 API では消せないので、DB の削除関数を使う。
+ * 削除関数は、対象と別の、実在する操作者が要る。
+ */
+export async function deleteTestUserWithHistory(
+  authId: string,
+  operatorId: string,
+): Promise<void> {
+  const { data, error } = await adminClient.rpc("delete_revoked_admin_user", {
+    p_user_id: authId,
+    p_operator_id: operatorId,
+    p_require_revoked: false,
+  });
+  if (error || data !== "deleted") {
+    throw new Error(
+      `テストユーザーの削除に失敗しました: ${error?.message ?? data}`,
+    );
+  }
+}
+
+/** ローカル Supabase の DB に直接つなぐ。使い終わったら end() で閉じる */
+export async function connectLocalDatabase(): Promise<Client> {
+  const url = process.env.DATABASE_URL;
+  if (!url) {
+    throw new Error("DATABASE_URL が必要です（ローカル Supabase の接続先）");
+  }
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)) {
+    throw new Error("ローカル以外のデータベースには接続しません");
+  }
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  return client;
 }
 
 /**
