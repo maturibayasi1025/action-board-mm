@@ -172,29 +172,44 @@ async function createRelatedData(userId: string) {
   return [mission.id, pendingXp.id, enpsGrant.id, awardGrant.id];
 }
 
-/** 関連データが参照している人を返す */
-async function relatedUsersOf(relatedIds: string[], client: Client = db) {
-  const { rows } = await client.query(
-    `SELECT
-       (SELECT approved_by FROM public.user_missions WHERE id = $1) AS approver,
-       (SELECT claimed_by_user_id FROM public.external_user_pending_xp WHERE id = $2) AS claimer,
-       (SELECT created_by_user_id FROM public.enps_late_submission_grants WHERE id = $3) AS "enpsGranter",
-       (SELECT created_by_user_id FROM public.award_late_submission_grants WHERE id = $4) AS "awardGranter"`,
+/**
+ * 関連データの行が残っているかと、参照している人を分けて返す。
+ * 行が消えたときも参照先は null になるので、参照先だけでは、消えた行と null にした行を区別できない。
+ */
+async function relatedDataOf(relatedIds: string[], client: Client = db) {
+  const { rows } = await client.query<{ name: string; userId: string | null }>(
+    `SELECT 'mission' AS name, approved_by AS "userId" FROM public.user_missions WHERE id = $1
+     UNION ALL
+     SELECT 'pendingXp', claimed_by_user_id FROM public.external_user_pending_xp WHERE id = $2
+     UNION ALL
+     SELECT 'enpsGrant', created_by_user_id FROM public.enps_late_submission_grants WHERE id = $3
+     UNION ALL
+     SELECT 'awardGrant', created_by_user_id FROM public.award_late_submission_grants WHERE id = $4`,
     relatedIds,
   );
-  return rows[0];
+  return {
+    remaining: rows.map(({ name }) => name).sort(),
+    userIds: Object.fromEntries(rows.map(({ name, userId }) => [name, userId])),
+  };
 }
+const ALL_RELATED = ["awardGrant", "enpsGrant", "mission", "pendingXp"];
 const relatedTo = (userId: string) => ({
-  approver: userId,
-  claimer: userId,
-  enpsGranter: userId,
-  awardGranter: userId,
+  remaining: ALL_RELATED,
+  userIds: {
+    mission: userId,
+    pendingXp: userId,
+    enpsGrant: userId,
+    awardGrant: userId,
+  },
 });
 const relatedAfterDeletion = () => ({
-  approver: null,
-  claimer: null,
-  enpsGranter: idOf(operator),
-  awardGranter: idOf(operator),
+  remaining: ALL_RELATED,
+  userIds: {
+    mission: null,
+    pendingXp: null,
+    enpsGrant: idOf(operator),
+    awardGrant: idOf(operator),
+  },
 });
 
 /** 別の接続でトランザクションを開き、最後に必ず巻き戻す */
@@ -459,7 +474,7 @@ describe("削除の関数", () => {
         "deleted",
       );
 
-      expect(await relatedUsersOf(related)).toEqual(relatedAfterDeletion());
+      expect(await relatedDataOf(related)).toEqual(relatedAfterDeletion());
       expect(await accountOf(idOf(target))).toEqual(ABSENT);
       expect(await historyOf(idOf(target))).toEqual(before);
     },
@@ -473,7 +488,7 @@ describe("削除の関数", () => {
     const related = await createRelatedData(idOf(target));
     const before = await historyOf(idOf(target));
     await operate();
-    expect(await relatedUsersOf(related)).toEqual(relatedTo(idOf(target)));
+    expect(await relatedDataOf(related)).toEqual(relatedTo(idOf(target)));
     expect(await accountOf(idOf(target))).toEqual(PRESENT);
     expect(await historyOf(idOf(target))).toEqual(before);
   }
@@ -584,7 +599,7 @@ describe("削除の関数", () => {
           [idOf(target)],
         );
         expect(rowCount).toBe(1);
-        expect(await relatedUsersOf(related, client)).toEqual(
+        expect(await relatedDataOf(related, client)).toEqual(
           relatedTo(idOf(target)),
         );
       });
@@ -638,7 +653,7 @@ it("repeatable read では2つの関数ともエラーになり、何も変え�
     }, "BEGIN ISOLATION LEVEL REPEATABLE READ");
   }
   expect(await historyOf(idOf(target))).toEqual(before);
-  expect(await relatedUsersOf(related)).toEqual(relatedTo(idOf(target)));
+  expect(await relatedDataOf(related)).toEqual(relatedTo(idOf(target)));
   expect(await accountOf(idOf(target))).toEqual(PRESENT);
 });
 
@@ -693,7 +708,7 @@ describe("関数を通さない削除を拒否するトリガー", () => {
     await expect(
       db.query("DELETE FROM auth.users WHERE id = $1", [idOf(target)]),
     ).rejects.toMatchObject({ code: FOREIGN_KEY_VIOLATION });
-    expect(await relatedUsersOf(related)).toEqual(relatedTo(idOf(target)));
+    expect(await relatedDataOf(related)).toEqual(relatedTo(idOf(target)));
     expect(await accountOf(idOf(target))).toEqual(PRESENT);
   });
 });
@@ -710,15 +725,27 @@ describe("競合", () => {
     [userId, idOf(operator)],
   ];
 
-  /** pid の接続が持つロックを、ほかの接続が待つまで待つ */
-  async function waitUntilBlocking(pid: number) {
+  /** 後の操作。待ちの確認を、その操作を実行している接続に限るため、接続の pid も調べられる */
+  type Second<T> = {
+    findPid: () => Promise<number | undefined>;
+    result: Promise<T>;
+  };
+
+  /** 後の操作を実行している接続自身が、firstPid の接続のロックを待つまで待つ */
+  async function waitUntilBlocked(
+    findSecondPid: Second<unknown>["findPid"],
+    firstPid: number,
+  ) {
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
-      const { rowCount } = await db.query(
-        "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))",
-        [pid],
-      );
-      if (rowCount) return;
+      const secondPid = await findSecondPid();
+      if (secondPid !== undefined) {
+        const { rows } = await db.query<{ blocked: boolean }>(
+          "SELECT $1 = ANY (pg_blocking_pids($2)) AS blocked",
+          [firstPid, secondPid],
+        );
+        if (rows[0].blocked) return;
+      }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error("後の操作が、先の操作を待っていません");
@@ -732,35 +759,64 @@ describe("競合", () => {
     [sql, args]: Query,
     firstResult: string | undefined,
     finish: "COMMIT" | "ROLLBACK",
-    startSecond: () => Promise<T>,
+    startSecond: () => Promise<Second<T>>,
   ): Promise<T> {
     const first = await connectLocalDatabase();
     try {
-      const { rows } = await first.query("SELECT pg_backend_pid() AS pid");
+      const firstPid = await backendPidOf(first);
       await first.query("BEGIN");
       const result = await first.query(sql, args);
       expect(result.rows[0]?.result).toBe(firstResult);
       expect(result.rowCount).toBe(1);
 
-      const second = startSecond();
+      const second = await startSecond();
       // 待ちの確認で失敗したときに、未処理の拒否として落とさない
-      second.catch(() => {});
-      await waitUntilBlocking(rows[0].pid);
+      second.result.catch(() => {});
+      await waitUntilBlocked(second.findPid, firstPid);
       await first.query(finish);
-      return await second;
+      return await second.result;
     } finally {
       await first.end();
     }
   }
 
-  async function runSecond([sql, args]: Query): Promise<string> {
+  async function backendPidOf(client: Client): Promise<number> {
+    const { rows } = await client.query("SELECT pg_backend_pid() AS pid");
+    return rows[0].pid;
+  }
+
+  async function startQuery([sql, args]: Query): Promise<Second<string>> {
     const client = await connectLocalDatabase();
-    try {
-      const { rows } = await client.query(sql, args);
-      return rows[0].result;
-    } finally {
-      await client.end();
-    }
+    const pid = await backendPidOf(client);
+    return {
+      findPid: async () => pid,
+      result: client
+        .query(sql, args)
+        .then(({ rows }) => rows[0].result)
+        .finally(() => client.end()),
+    };
+  }
+
+  /**
+   * Auth の管理 API で削除する。Auth の接続の pid は直接は分からないので、
+   * 対象者の auth.users の行に行ロックを取りにいっている Auth の接続を探す。
+   * 対象者はテストごとに作るので、この行を触る Auth の接続はこの削除だけになる。
+   */
+  async function startAuthDeletion(userId: string) {
+    return {
+      findPid: async () => {
+        const { rows } = await db.query<{ pid: number }>(
+          `SELECT l.pid
+           FROM pg_locks l
+           JOIN pg_stat_activity a ON a.pid = l.pid AND a.usename = 'supabase_auth_admin'
+           JOIN auth.users u ON u.ctid = format('(%s,%s)', l.page, l.tuple)::tid
+           WHERE l.locktype = 'tuple' AND l.relation = 'auth.users'::regclass AND u.id = $1`,
+          [userId],
+        );
+        return rows[0]?.pid;
+      },
+      result: adminClient.auth.admin.deleteUser(userId),
+    };
   }
 
   let target: string;
@@ -777,7 +833,7 @@ describe("競合", () => {
         restoreQuery(target, revocationId),
         "restored",
         "COMMIT",
-        () => runSecond(deleteQuery(target)),
+        () => startQuery(deleteQuery(target)),
       ),
     ).toBe("not_revoked");
     expect(await accountOf(target)).toEqual(PRESENT);
@@ -787,7 +843,7 @@ describe("競合", () => {
     const before = await historyOf(target);
     expect(
       await runWhileBlocked(deleteQuery(target), "deleted", "COMMIT", () =>
-        runSecond(restoreQuery(target, revocationId)),
+        startQuery(restoreQuery(target, revocationId)),
       ),
     ).toBe("target_missing");
     expect(await historyOf(target)).toEqual(before);
@@ -797,7 +853,7 @@ describe("競合", () => {
   it("削除が先なら、あとの削除は待ったあと target_missing になる", async () => {
     expect(
       await runWhileBlocked(deleteQuery(target), "deleted", "COMMIT", () =>
-        runSecond(deleteQuery(target)),
+        startQuery(deleteQuery(target)),
       ),
     ).toBe("target_missing");
   });
@@ -810,7 +866,7 @@ describe("競合", () => {
         "restored",
         "COMMIT",
         () =>
-          runSecond([
+          startQuery([
             "SELECT public.restore_admin_permission($1, $2, $3) AS result",
             [target, revocationId, another],
           ]),
@@ -824,7 +880,7 @@ describe("競合", () => {
   it("削除が先で巻き戻したら、再付与は restored になり、アカウントは残る", async () => {
     expect(
       await runWhileBlocked(deleteQuery(target), "deleted", "ROLLBACK", () =>
-        runSecond(restoreQuery(target, revocationId)),
+        startQuery(restoreQuery(target, revocationId)),
       ),
     ).toBe("restored");
     expect(await accountOf(target)).toEqual(PRESENT);
@@ -835,7 +891,7 @@ describe("競合", () => {
       restoreQuery(target, revocationId),
       "restored",
       "COMMIT",
-      () => adminClient.auth.admin.deleteUser(target),
+      () => startAuthDeletion(target),
     );
     expect(error).toMatchObject({ status: 500, code: "unexpected_failure" });
     expect(await accountOf(target)).toEqual(PRESENT);
@@ -850,7 +906,7 @@ describe("競合", () => {
         ],
         undefined,
         "COMMIT",
-        () => runSecond(deleteQuery(target)),
+        () => startQuery(deleteQuery(target)),
       ),
     ).toBe("not_revoked");
     expect(await accountOf(target)).toEqual(PRESENT);
