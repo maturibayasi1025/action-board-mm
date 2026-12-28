@@ -2285,6 +2285,14 @@ export type Database = {
     };
     Functions: {
       calculate_level_from_xp: { Args: { xp: number }; Returns: number };
+      delete_revoked_admin_user: {
+        Args: {
+          p_operator_id: string;
+          p_require_revoked: boolean;
+          p_user_id: string;
+        };
+        Returns: string;
+      };
       is_active_user: { Args: { uid: string }; Returns: boolean };
       get_daily_user_mission_counts: {
         Args: { p_end_date: string; p_start_date: string };
@@ -2568,6 +2576,14 @@ export type Database = {
           user_name: string;
           xp: number;
         }[];
+      };
+      restore_admin_permission: {
+        Args: {
+          p_restored_by: string;
+          p_revocation_id: string;
+          p_user_id: string;
+        };
+        Returns: string;
       };
       total_xp_for_level: { Args: { level: number }; Returns: number };
     };
