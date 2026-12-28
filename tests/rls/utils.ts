@@ -193,18 +193,26 @@ export async function readLocalStack(
   command = "supabase",
 ): Promise<LocalStack> {
   try {
-    const { stdout } = await promisify(execFile)(command, [
-      "status",
-      "-o",
-      "json",
-    ]);
+    const { stdout } = await promisify(execFile)(
+      command,
+      ["status", "-o", "json"],
+      // config.toml が真偽値として読む変数は、未設定だと CLI が設定を読めずに失敗する。
+      // CI のテストの手順には無いので補う。接続先には影響しない
+      {
+        env: {
+          SMTP_ENABLED: "false",
+          ENABLE_CONFIRMATIONS: "false",
+          ...process.env,
+        },
+      },
+    );
     const { API_URL: apiUrl, DB_URL: databaseUrl } = JSON.parse(stdout);
     if (apiUrl && databaseUrl) return { apiUrl, databaseUrl };
   } catch {
     // 出力にはキーが含まれるので、元のエラーは出さない
   }
   throw new Error(
-    "ローカル Supabase の接続先を確かめられません（supabase start と、PATH の supabase コマンドが必要です）",
+    "ローカル Supabase の接続先を確かめられません（supabase start と、PATH の supabase コマンドが必要です。原因は supabase status で確かめてください）",
   );
 }
 let localStack: Promise<LocalStack> | undefined;
