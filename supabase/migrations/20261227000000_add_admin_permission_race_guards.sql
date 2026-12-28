@@ -129,6 +129,10 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
+  -- ほかの分離レベルでは、トランザクションの開始後に確定した取り消しの履歴を見落とす
+  IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'guard_revoked_user_deletion: transaction isolation level must be read committed';
+  END IF;
   -- 削除の関数が、同じトランザクションの中で対象の ID を置く
   IF pg_catalog.current_setting('app.admin_delete_user_id', true) = OLD.id::text THEN
     RETURN OLD;
@@ -142,7 +146,7 @@ BEGIN
 END;
 $$;
 
-COMMENT ON FUNCTION public.guard_revoked_user_deletion() IS '取り消しの履歴がある Auth ユーザーの削除を、delete_revoked_admin_user 以外からは拒否する。auth.users の BEFORE DELETE トリガー用。';
+COMMENT ON FUNCTION public.guard_revoked_user_deletion() IS '取り消しの履歴がある Auth ユーザーの削除を、delete_revoked_admin_user 以外からは拒否する。read committed 以外の分離レベルでは、履歴がなくても拒否する。auth.users の BEFORE DELETE トリガー用。';
 
 -- 3. 実行権限。既定の権限で anon などにも付くので、明示的に外す。
 REVOKE ALL ON FUNCTION public.restore_admin_permission(uuid, uuid, uuid) FROM PUBLIC, anon, authenticated;
