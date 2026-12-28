@@ -41,7 +41,7 @@ type Account = Awaited<ReturnType<typeof createTestUser>>;
 /** 再付与・取り消し・削除の操作者。関連データの持ち主も兼ねる */
 let operator: Account;
 let db: Client;
-let surveyIds: { enps: string; award: string };
+let surveyIds: { enps: string; award: string } | undefined;
 let userIds: string[] = [];
 
 const idOf = (account: Account) => account.user.userId;
@@ -124,6 +124,7 @@ const ABSENT = { auth: false, profile: false, private: false };
 
 /** 削除を外部キーで妨げる4つの関連データを、対象者を参照させて作る */
 async function createRelatedData(userId: string) {
+  if (!surveyIds) throw new Error("アンケートが準備できていません");
   const mission = unwrap(
     await adminClient
       .from("user_missions")
@@ -228,6 +229,7 @@ async function inTransaction(
 }
 
 beforeAll(async () => {
+  // 最初に呼ぶ。API と DB がローカルの同じ環境でなければ、何も書かずに止まる
   db = await connectLocalDatabase();
   operator = await createTestUser();
   const survey = {
@@ -263,10 +265,13 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
-  await adminClient.from("enps_surveys").delete().eq("id", surveyIds.enps);
-  await adminClient.from("award_surveys").delete().eq("id", surveyIds.award);
-  await cleanupTestUser(idOf(operator));
-  await db.end();
+  // 準備の途中で止まったときは、作ったものだけを片付ける
+  if (surveyIds) {
+    await adminClient.from("enps_surveys").delete().eq("id", surveyIds.enps);
+    await adminClient.from("award_surveys").delete().eq("id", surveyIds.award);
+  }
+  if (operator) await cleanupTestUser(idOf(operator));
+  await db?.end();
 });
 
 describe("権限と属性", () => {
@@ -630,32 +635,38 @@ describe("削除の関数", () => {
   });
 });
 
-it("repeatable read では2つの関数ともエラーになり、何も変えない", async () => {
-  const target = await newUser();
-  const revocationId = await revoke(idOf(target));
-  const related = await createRelatedData(idOf(target));
-  const before = await historyOf(idOf(target));
-  const calls: [string, unknown[]][] = [
-    [
-      "SELECT public.restore_admin_permission($1, $2, $3)",
-      [idOf(target), revocationId, idOf(operator)],
-    ],
-    [
-      "SELECT public.delete_revoked_admin_user($1, $2, true)",
-      [idOf(target), idOf(operator)],
-    ],
-  ];
-  for (const [sql, args] of calls) {
-    await inTransaction(async (client) => {
-      await expect(client.query(sql, args)).rejects.toThrow(
-        "transaction isolation level must be read committed",
-      );
-    }, "BEGIN ISOLATION LEVEL REPEATABLE READ");
-  }
-  expect(await historyOf(idOf(target))).toEqual(before);
-  expect(await relatedDataOf(related)).toEqual(relatedTo(idOf(target)));
-  expect(await accountOf(idOf(target))).toEqual(PRESENT);
-});
+const STRICTER_ISOLATION_LEVELS = ["REPEATABLE READ", "SERIALIZABLE"];
+const ISOLATION_REFUSED = "transaction isolation level must be read committed";
+
+it.each(STRICTER_ISOLATION_LEVELS)(
+  "%s では2つの関数ともエラーになり、何も変えない",
+  async (level) => {
+    const target = await newUser();
+    const revocationId = await revoke(idOf(target));
+    const related = await createRelatedData(idOf(target));
+    const before = await historyOf(idOf(target));
+    const calls: [string, unknown[]][] = [
+      [
+        "SELECT public.restore_admin_permission($1, $2, $3)",
+        [idOf(target), revocationId, idOf(operator)],
+      ],
+      [
+        "SELECT public.delete_revoked_admin_user($1, $2, true)",
+        [idOf(target), idOf(operator)],
+      ],
+    ];
+    for (const [sql, args] of calls) {
+      await inTransaction(async (client) => {
+        await expect(client.query(sql, args)).rejects.toThrow(
+          ISOLATION_REFUSED,
+        );
+      }, `BEGIN ISOLATION LEVEL ${level}`);
+    }
+    expect(await historyOf(idOf(target))).toEqual(before);
+    expect(await relatedDataOf(related)).toEqual(relatedTo(idOf(target)));
+    expect(await accountOf(idOf(target))).toEqual(PRESENT);
+  },
+);
 
 describe("関数を通さない削除を拒否するトリガー", () => {
   it.each([
@@ -689,6 +700,71 @@ describe("関数を通さない削除を拒否するトリガー", () => {
       ).rejects.toThrow(DELETION_REFUSED);
     });
     expect(await accountOf(idOf(target))).toEqual(PRESENT);
+  });
+
+  describe.each(STRICTER_ISOLATION_LEVELS)("%s", (level) => {
+    const begin = `BEGIN ISOLATION LEVEL ${level}`;
+
+    it.each([
+      ["履歴のない人", async () => {}],
+      ["取り消し中の人", revoke],
+      ["再付与済みの人", revokeAndRestore],
+    ])("%sは、印の有無にかかわらず削除できない", async (_label, prepare) => {
+      const target = idOf(await newUser());
+      await prepare(target);
+      for (const marker of ["", target]) {
+        await inTransaction(async (client) => {
+          await client.query("SELECT set_config($1, $2, true)", [
+            MARKER,
+            marker,
+          ]);
+          await expect(
+            client.query("DELETE FROM auth.users WHERE id = $1", [target]),
+          ).rejects.toThrow(ISOLATION_REFUSED);
+        }, begin);
+      }
+      expect(await accountOf(target)).toEqual(PRESENT);
+    });
+
+    it("履歴が付く前のスナップショットを持つトランザクションからも削除できない", async () => {
+      const target = idOf(await newUser());
+      const countHistory = async (client: Client) =>
+        (
+          await client.query(
+            "SELECT 1 FROM public.admin_permission_revocations WHERE user_id = $1",
+            [target],
+          )
+        ).rowCount;
+      await inTransaction(async (client) => {
+        expect(await countHistory(client)).toBe(0);
+        await revoke(target);
+        // 確定した履歴が、このトランザクションからは見えない
+        expect(await countHistory(db)).toBe(1);
+        expect(await countHistory(client)).toBe(0);
+        await expect(
+          client.query("DELETE FROM auth.users WHERE id = $1", [target]),
+        ).rejects.toThrow(ISOLATION_REFUSED);
+      }, begin);
+      expect(await accountOf(target)).toEqual(PRESENT);
+    });
+  });
+
+  it("read committed では、履歴のない人を直接の SQL で今までどおり削除できる", async () => {
+    const target = idOf(await newUser());
+    const client = await connectLocalDatabase();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      const { rowCount } = await client.query(
+        "DELETE FROM auth.users WHERE id = $1",
+        [target],
+      );
+      expect(rowCount).toBe(1);
+      await client.query("COMMIT");
+    } finally {
+      await client.end();
+    }
+    expect((await accountOf(target)).auth).toBe(false);
+    await cleanupTestUser(target);
   });
 
   it("履歴のない人は、Auth の管理 API で今までどおり削除できる", async () => {

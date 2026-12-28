@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "@jest/globals";
-import { Client } from "pg";
 import {
   adminClient,
   cleanupTestUser,
+  connectLocalDatabase,
   createTestUser,
   deleteTestUserWithHistory,
   getAnonClient,
@@ -36,15 +36,7 @@ const COLUMN_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
  * API の拒否だけでは、UPDATE や DELETE が誤って付与されても、絞り込みに要る SELECT がないための拒否と見分けられない。
  */
 async function fetchPrivileges(role: string) {
-  const url = process.env.DATABASE_URL;
-  if (!url) {
-    throw new Error("DATABASE_URL が必要です（ローカル Supabase の接続先）");
-  }
-  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)) {
-    throw new Error("ローカル以外のデータベースには接続しません");
-  }
-  const client = new Client({ connectionString: url });
-  await client.connect();
+  const client = await connectLocalDatabase();
   try {
     const { rows } = await client.query<{ table: string[]; column: string[] }>(
       `SELECT
@@ -65,11 +57,13 @@ describe("admin_permission_revocations の権限と制約", () => {
   let member: Awaited<ReturnType<typeof createTestUser>>;
 
   beforeAll(async () => {
+    // 何かを書く前に、API と DB がローカルの同じ環境であることを確かめる
+    await (await connectLocalDatabase()).end();
     member = await createTestUser();
   });
 
   afterAll(async () => {
-    await cleanupTestUser(member.user.userId);
+    if (member) await cleanupTestUser(member.user.userId);
   });
 
   describe.each([

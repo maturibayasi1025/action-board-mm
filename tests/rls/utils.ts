@@ -177,18 +177,63 @@ export async function deleteTestUserWithHistory(
   }
 }
 
-/** ローカル Supabase の DB に直接つなぐ。使い終わったら end() で閉じる */
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+
+/**
+ * ローカル Supabase の DB に直接つなぐ。使い終わったら end() で閉じる。
+ * テストデータを書く前に呼ぶこと。API と DB のどちらかがローカルでないか、
+ * 別々の環境を指していれば、何も書かずに例外にする。
+ */
 export async function connectLocalDatabase(): Promise<Client> {
-  const url = process.env.DATABASE_URL;
-  if (!url) {
+  const apiUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  if (!apiUrl || !LOCAL_HOSTS.includes(new URL(apiUrl).hostname)) {
+    throw new Error("ローカル以外の Supabase API には接続しません");
+  }
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
     throw new Error("DATABASE_URL が必要です（ローカル Supabase の接続先）");
   }
-  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)) {
+  const client = new Client({ connectionString });
+  // URL のホスト名は、クエリの host や PGHOST で変わりうる。pg が実際に使う値で判定する
+  if (!LOCAL_HOSTS.includes(client.host)) {
     throw new Error("ローカル以外のデータベースには接続しません");
   }
-  const client = new Client({ connectionString: url });
   await client.connect();
+  try {
+    await assertSameEnvironment(client);
+  } catch (error) {
+    await client.end();
+    throw error;
+  }
   return client;
+}
+
+/**
+ * API から読んだグッジョブが DB にもあることで、両方が同じ環境だと確かめる。
+ * シードの id は固定なので、環境ごとに違う作成日時まで比べる。
+ */
+export async function assertSameEnvironment(
+  client: Pick<Client, "query">,
+): Promise<void> {
+  const { data: mission, error } = await adminClient
+    .from("missions")
+    .select("id, created_at")
+    .order("created_at")
+    .order("id")
+    .limit(1)
+    .single();
+  if (error) {
+    throw new Error(
+      `API と DB が同じ環境か確かめられません（グッジョブのシードが必要です）: ${error.message}`,
+    );
+  }
+  const { rowCount } = await client.query(
+    "SELECT 1 FROM public.missions WHERE id = $1 AND created_at = $2::timestamptz",
+    [mission.id, mission.created_at],
+  );
+  if (rowCount !== 1) {
+    throw new Error("Supabase API と DATABASE_URL が別の環境を指しています");
+  }
 }
 
 /**
